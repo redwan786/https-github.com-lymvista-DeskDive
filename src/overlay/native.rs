@@ -1,7 +1,7 @@
 //! Single owner for native windows. Present/hide/restore acknowledgements are
 //! sent only after the platform call completes, including server round trips.
 
-use std::{sync::mpsc, thread, time::Duration};
+use std::{collections::VecDeque, sync::mpsc, thread, time::Duration};
 use tiny_skia::Pixmap;
 use tokio::sync::{broadcast, oneshot};
 
@@ -28,20 +28,44 @@ pub(super) trait Surfaces {
     fn pill_top_inset(&self) -> ResultOf<u32> {
         Ok(0)
     }
+    /// True when output geometry or configure state changed and the next
+    /// present must rebuild the full annotation canvas.
+    fn take_full_redraw(&mut self) -> bool {
+        false
+    }
+    /// Map the capture coordinate space in Scene onto the surface workspace.
+    fn map_scene(&self, scene: &Scene) -> ResultOf<Scene> {
+        Ok(scene.clone())
+    }
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,
         pill: &Pixmap,
         workspace: Rect,
         pill_bounds: Rect,
+        revision: u64,
     ) -> ResultOf<()>;
     fn set_visible(&mut self, visible: bool) -> ResultOf<()>;
+    /// Whether the surfaces are confirmed visible rather than hidden or
+    /// uncertain after a failed visibility rollback.
+    fn is_visible(&self) -> bool {
+        true
+    }
+    /// Whether the surfaces have a usable workspace. Native Wayland can
+    /// temporarily have no configured outputs during hotplug.
+    fn ready(&self) -> bool {
+        true
+    }
     fn set_editing(&mut self, editing: bool) -> ResultOf<()>;
     fn poll(&mut self) -> ResultOf<Vec<UiInput>>;
 }
 
 pub(super) enum UiInput {
-    Click(i32, i32),
+    Click {
+        x: i32,
+        y: i32,
+        revision: Option<u64>,
+    },
     Text(String),
     Backspace,
     Enter,
@@ -103,13 +127,31 @@ impl NativeOverlay {
     }
 
     pub fn with_top_offset(top_offset: u32) -> ResultOf<Self> {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        if crate::overlay::uses_native_wayland(&crate::session::resolve()) {
+            return Self::wayland_with_top_offset(top_offset);
+        }
         #[cfg(target_os = "linux")]
-        let create = x11::Windows::new;
+        return Self::x11_with_top_offset(top_offset);
         #[cfg(target_os = "windows")]
-        let create = win32::Windows::new;
+        return Self::start(win32::Windows::new, top_offset);
         #[cfg(target_os = "macos")]
-        let create = macos::Panels::new;
-        Self::start(create, top_offset)
+        return Self::start(macos::Panels::new, top_offset);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn x11_with_top_offset(top_offset: u32) -> ResultOf<Self> {
+        Self::start(super::x11::Windows::new, top_offset)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub fn wayland() -> ResultOf<Self> {
+        Self::wayland_with_top_offset(DEFAULT_TOP_OFFSET)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub fn wayland_with_top_offset(top_offset: u32) -> ResultOf<Self> {
+        Self::start(super::wayland::Windows::new, top_offset)
     }
 
     fn start<S: Surfaces + 'static>(
@@ -197,14 +239,27 @@ impl Overlay for NativeOverlay {
     }
 }
 
+const SNAPSHOT_HISTORY: usize = 4;
+
+struct LayoutSnapshot {
+    revision: u64,
+    layout: PillLayout,
+    state: PillState,
+}
+
 struct Hud<S> {
     windows: S,
     events: Events,
     renderer: Renderer,
     scene: Option<Scene>,
     workspace: Rect,
+    layout_workspace: Rect,
     layout: Option<PillLayout>,
+    layout_revision: u64,
+    previous: VecDeque<LayoutSnapshot>,
     hidden: usize,
+    shown: bool,
+    needs_show: bool,
     editing: bool,
     command: String,
     countdown: Option<String>,
@@ -230,8 +285,18 @@ impl<S: Surfaces> Hud<S> {
                 width: 0,
                 height: 0,
             },
+            layout_workspace: Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
             layout: None,
+            layout_revision: 0,
+            previous: VecDeque::new(),
             hidden: 0,
+            shown: false,
+            needs_show: false,
             editing: false,
             command: String::new(),
             countdown: None,
@@ -249,64 +314,152 @@ impl<S: Surfaces> Hud<S> {
                     return Ok(());
                 }
                 if self.hidden == 0 && self.scene.is_some() {
-                    if self.editing {
+                    let was_editing = self.editing;
+                    if was_editing {
                         self.windows.set_editing(false)?;
                     }
-                    self.windows.set_visible(false)?;
+                    if let Err(error) = self.windows.set_visible(false) {
+                        if self.windows.is_visible() {
+                            if was_editing {
+                                let _ = self.windows.set_editing(true);
+                            }
+                            self.shown = true;
+                        } else {
+                            // Rollback failed: the HUD is hidden or uncertain.
+                            // Never re-enable exclusive focus on it here; the
+                            // paired Restore (or the next Present) must show it
+                            // again before editing can resume.
+                            self.shown = false;
+                            self.needs_show = true;
+                        }
+                        return Err(error);
+                    }
+                    self.shown = false;
+                    self.needs_show = false;
                 }
                 self.hidden += 1;
                 Ok(())
             }
             Command::Restore => {
-                if self.hidden == 1 && self.scene.is_some() {
-                    self.windows.set_visible(true)?;
-                    if self.editing {
+                let was_hidden = self.hidden > 0;
+                self.hidden = self.hidden.saturating_sub(1);
+                if self.hidden == 0 && self.scene.is_some() {
+                    let restore_focus = was_hidden || self.needs_show;
+                    let need_show = restore_focus || !self.shown || !self.windows.is_visible();
+                    if need_show {
+                        if let Err(error) = self.windows.set_visible(true) {
+                            self.shown = false;
+                            self.needs_show = true;
+                            return Err(error);
+                        }
+                        self.shown = true;
+                        self.needs_show = false;
+                    }
+                    if restore_focus && self.editing && self.shown && self.windows.is_visible() {
                         self.windows.set_editing(true)?;
                     }
                 }
-                self.hidden = self.hidden.saturating_sub(1);
                 Ok(())
             }
         }
     }
 
     fn present(&mut self, scene: Scene) -> ResultOf<()> {
+        self.present_scene(scene, true)
+    }
+
+    fn present_scene(&mut self, scene: Scene, allow_editing: bool) -> ResultOf<()> {
+        if !self.windows.ready() {
+            // No configured outputs remain (for example during a display
+            // switch). Keep the latest scene and wait for a layer to return.
+            if !matches!(scene.pill, PillState::Editing) {
+                self.command.clear();
+            }
+            if !matches!(scene.pill, PillState::Reviewing(_)) {
+                self.answered = None;
+            }
+            self.countdown = scene.pill.countdown(Instant::now());
+            self.editing = false;
+            self.shown = false;
+            self.needs_show = true;
+            self.scene = Some(scene);
+            return Ok(());
+        }
         let workspace = self.windows.workspace()?;
         let dock = self.windows.pill_dock()?;
         let top_offset = self
             .top_offset
             .saturating_add(self.windows.pill_top_inset()?);
-        let editing = scene.pill == PillState::Editing;
-        if !editing {
+        let layout_workspace = dock;
+        let full_redraw = self.windows.take_full_redraw();
+        let render_scene = self.windows.map_scene(&scene)?;
+        let editing = allow_editing && scene.pill == PillState::Editing;
+        if scene.pill != PillState::Editing {
             self.command.clear();
         }
-        let layout = if workspace == self.workspace
+        let old_revision = self.layout_revision;
+        let candidate = PillLayout::with_top_offset(&render_scene, layout_workspace, top_offset);
+        let same_layout = self
+            .scene
+            .as_ref()
+            .is_some_and(|old| old.pill == scene.pill)
+            && self.layout.as_ref().is_some_and(|old| *old == candidate);
+        let old_snapshot = self.layout.clone().and_then(|layout| {
+            self.scene.as_ref().map(|scene| LayoutSnapshot {
+                revision: old_revision,
+                layout,
+                state: scene.pill.clone(),
+            })
+        });
+        let revision = if same_layout {
+            old_revision
+        } else {
+            old_revision.wrapping_add(1).max(1)
+        };
+        let layout = if !full_redraw
+            && workspace == self.workspace
+            && layout_workspace == self.layout_workspace
             && self
                 .scene
                 .as_ref()
                 .is_some_and(|old| old.bounds == scene.bounds && old.shapes == scene.shapes)
         {
-            let layout = PillLayout::with_top_offset(&scene, dock, top_offset);
-            let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
-            self.windows.draw(None, &pill, workspace, layout.bounds)?;
+            let layout = candidate;
+            let pill = self
+                .renderer
+                .pill(&render_scene.pill, &layout, &self.command)?;
+            self.windows
+                .draw(None, &pill, workspace, layout.bounds, revision)?;
             layout
         } else {
-            let frame = self
-                .renderer
-                .render(&scene, workspace, dock, &self.command, top_offset)?;
+            let frame =
+                self.renderer
+                    .render(&render_scene, workspace, dock, &self.command, top_offset)?;
             self.windows.draw(
                 Some(&frame.canvas),
                 &frame.pill,
                 workspace,
                 frame.layout.bounds,
+                revision,
             )?;
             frame.layout
         };
         if self.hidden == 0 {
-            if self.scene.is_none() {
-                self.windows.set_visible(true)?;
+            let need_show = !self.shown || self.needs_show || !self.windows.is_visible();
+            let did_show = need_show;
+            if need_show {
+                if let Err(error) = self.windows.set_visible(true) {
+                    self.shown = false;
+                    self.needs_show = true;
+                    return Err(error);
+                }
+                self.shown = true;
+                self.needs_show = false;
             }
-            if editing != self.editing {
+            if (editing != self.editing || (did_show && editing))
+                && self.shown
+                && self.windows.is_visible()
+            {
                 // Only the controller's Editing scene acknowledges that automation
                 // has paused. BeginEdit itself never takes keyboard focus.
                 self.windows.set_editing(editing)?;
@@ -318,6 +471,16 @@ impl<S: Surfaces> Hud<S> {
         self.countdown = scene.pill.countdown(Instant::now());
         self.editing = editing;
         self.workspace = workspace;
+        self.layout_workspace = layout_workspace;
+        self.layout_revision = revision;
+        if let Some(snapshot) = old_snapshot
+            && snapshot.revision != revision
+        {
+            self.previous.push_back(snapshot);
+            while self.previous.len() > SNAPSHOT_HISTORY {
+                self.previous.pop_front();
+            }
+        }
         self.layout = Some(layout);
         self.scene = Some(scene);
         Ok(())
@@ -325,7 +488,7 @@ impl<S: Surfaces> Hud<S> {
 
     fn finish_edit(&mut self) -> ResultOf<String> {
         if self.editing {
-            if self.hidden == 0 {
+            if self.hidden == 0 && self.shown && self.windows.is_visible() {
                 self.windows.set_editing(false)?;
             }
             self.editing = false;
@@ -368,17 +531,33 @@ impl<S: Surfaces> Hud<S> {
         {
             self.emit(OverlayEvent::CancelClicked(prompt.review_id))?;
         }
+        let mut needs_redraw = false;
+        let mut canceled_editing = false;
         for input in inputs {
             match input {
                 UiInput::Redraw => {
-                    let scene = self.scene.clone().unwrap();
-                    self.present(scene)?;
+                    needs_redraw = true;
                 }
-                UiInput::Click(x, y) => {
-                    if let Some(event) = self
-                        .layout
-                        .as_ref()
-                        .and_then(|layout| layout.hit_test(&state, x, y, Instant::now()))
+                UiInput::Click { x, y, revision } => {
+                    let now = Instant::now();
+                    let event = match revision {
+                        None => self
+                            .layout
+                            .as_ref()
+                            .and_then(|layout| layout.hit_test(&state, x, y, now)),
+                        Some(revision) if revision == self.layout_revision => self
+                            .layout
+                            .as_ref()
+                            .and_then(|layout| layout.hit_test(&state, x, y, now)),
+                        Some(revision) => self
+                            .previous
+                            .iter()
+                            .rev()
+                            .find(|old| old.revision == revision)
+                            .and_then(|old| old.layout.hit_test(&old.state, x, y, now))
+                            .filter(|event| *event == OverlayEvent::StopClicked),
+                    };
+                    if let Some(event) = event
                         && (self.hidden == 0 || event == OverlayEvent::StopClicked)
                     {
                         self.emit(event)?;
@@ -395,11 +574,13 @@ impl<S: Surfaces> Hud<S> {
                 }
                 UiInput::Enter if self.editing && !self.command.trim().is_empty() => {
                     let command = self.finish_edit()?;
+                    canceled_editing = true;
                     self.emit(OverlayEvent::SubmitCommand(command))?;
                     repaint = true;
                 }
                 UiInput::Escape | UiInput::FocusLost if self.editing => {
                     self.finish_edit()?;
+                    canceled_editing = true;
                     self.emit(OverlayEvent::CancelEdit)?;
                     repaint = true;
                 }
@@ -411,10 +592,20 @@ impl<S: Surfaces> Hud<S> {
                 _ => {}
             }
         }
+        if needs_redraw {
+            let scene = self.scene.clone().unwrap();
+            self.present_scene(scene, !canceled_editing)?;
+            repaint = false;
+        }
         if repaint && let Some(layout) = &self.layout {
             let pill = self.renderer.pill(&state, layout, &self.command)?;
-            self.windows
-                .draw(None, &pill, self.workspace, layout.bounds)?;
+            self.windows.draw(
+                None,
+                &pill,
+                self.workspace,
+                layout.bounds,
+                self.layout_revision,
+            )?;
             self.countdown = countdown;
         }
         Ok(())
