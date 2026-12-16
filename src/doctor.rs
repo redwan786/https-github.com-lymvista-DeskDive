@@ -223,7 +223,108 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     Ok(())
 }
 
-async fn display(report: &mut Report, hud_top_offset: u32) -> Result<(), super::Error> {
+/// Which command of the file an observation error is about, going by the key
+/// every message from the custom desktop starts with.
+#[cfg(target_os = "linux")]
+fn failed_command(error: &deskdive::desktop::DesktopError) -> &'static str {
+    let message = error.to_string();
+    [
+        ("observe.capture", "Capture command"),
+        ("observe.monitors", "Monitors command"),
+        ("observe.active_window", "Active window command"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| message.find(key).map(|at| (at, label)))
+    .min()
+    .map_or("Observation", |(_, label)| label)
+}
+
+/// Checks a desktop that is observed through the commands in a file. Input is
+/// reported as absent by design, not as a problem to fix.
+#[cfg(target_os = "linux")]
+async fn custom_display(report: &mut Report, file: &Path) -> Result<(), super::Error> {
+    const FIX: &str = "edit the file; desktop.custom.example.toml shows a working one";
+    let desktop = match deskdive::desktop::CustomDesktop::from_file(file) {
+        Ok(desktop) => desktop,
+        Err(e) => {
+            report.check("Desktop config", false, e.to_string(), FIX);
+            return Ok(());
+        }
+    };
+    let name = &desktop.config().name;
+    report.check(
+        "Desktop config",
+        true,
+        format!(
+            "{}{}",
+            file.display(),
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(" ({name})")
+            }
+        ),
+        "",
+    );
+    report.check(
+        "Input control",
+        true,
+        "none. This desktop can be observed only",
+        "",
+    );
+    let obs = match desktop.observe(CaptureRequest::default()).await {
+        Ok(obs) => obs,
+        Err(e) => {
+            report.check(failed_command(&e), false, e.to_string(), FIX);
+            return Ok(());
+        }
+    };
+    report.check(
+        "Capture command",
+        true,
+        format!("{}x{}", obs.frame.width(), obs.frame.height()),
+        "",
+    );
+    for m in &obs.monitors {
+        let b = m.bounds;
+        report.check(
+            format!("Monitor {}", m.id),
+            true,
+            format!(
+                "{}x{} at ({}, {}) · {:.2}x{}",
+                b.width,
+                b.height,
+                b.x,
+                b.y,
+                m.scale_factor,
+                if m.primary { " primary" } else { "" }
+            ),
+            "",
+        );
+    }
+    if desktop.config().observe.active_window.is_some() {
+        report.check(
+            "Active window",
+            true,
+            obs.active_window
+                .map_or("none focused".into(), |w| format!("{:?}", w.title)),
+            "",
+        );
+    }
+    Ok(())
+}
+
+async fn display(
+    report: &mut Report,
+    custom: Option<&Path>,
+    hud_top_offset: u32,
+) -> Result<(), super::Error> {
+    #[cfg(target_os = "linux")]
+    if let Some(file) = custom {
+        return custom_display(report, file).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = custom;
     #[cfg(target_os = "linux")]
     let desktop = {
         use deskdive::session::{self, Outcome, Session};
@@ -448,6 +549,7 @@ async fn models(report: &mut Report, config: &RoutingConfig) {
 pub async fn run(
     config: Result<RoutingConfig, super::Error>,
     json: bool,
+    custom: Option<&Path>,
     hud_top_offset: u32,
 ) -> Result<(), super::Error> {
     let mut report = Report::default();
@@ -463,7 +565,7 @@ pub async fn run(
             return Err(format!("{error}\n  Fix: {fix}").into());
         }
     };
-    if let Err(e) = display(&mut report, hud_top_offset).await {
+    if let Err(e) = display(&mut report, custom, hud_top_offset).await {
         report.check("Desktop", false, e.to_string(), DISPLAY_FIX);
     }
     #[cfg(target_os = "linux")]

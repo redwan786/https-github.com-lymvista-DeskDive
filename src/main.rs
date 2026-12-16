@@ -54,6 +54,13 @@ struct Cli {
     #[arg(long, global = true)]
     forget_session: bool,
 
+    /// Observe a desktop through the commands in this TOML file, for setups
+    /// with no native backend. It can be watched but never controlled. Not
+    /// combined with --session, and DESKDIVE_SESSION is ignored.
+    #[cfg(target_os = "linux")]
+    #[arg(long, global = true, value_name = "TOML")]
+    desktop_config: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -119,6 +126,32 @@ enum Command {
 }
 
 impl Cli {
+    /// Rules between flags that clap cannot express. `conflicts_with` between
+    /// two `global` flags is not checked when they are given on opposite sides
+    /// of a subcommand (`--session x11 mcp --desktop-config F`), so it is done
+    /// here on the parsed result, before anything is dispatched or printed.
+    fn check(&self) -> Result<(), clap::Error> {
+        #[cfg(target_os = "linux")]
+        if self.desktop_config.is_some() && self.session.is_some() {
+            use clap::{CommandFactory, error::ErrorKind};
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "the argument '--desktop-config <TOML>' cannot be used with '--session \
+                 <wayland|x11>': a desktop described by a file is neither, so there is no \
+                 display server to choose",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The observe-only desktop file, when one was asked for. Linux only.
+    fn desktop_file(&self) -> Option<&std::path::Path> {
+        #[cfg(target_os = "linux")]
+        return self.desktop_config.as_deref();
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     #[cfg(any(target_os = "macos", test))]
     fn needs_appkit(&self) -> bool {
         match self.command {
@@ -370,12 +403,22 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         return Ok(());
     }
     if let Command::Doctor { json } = cli.command {
-        return doctor::run(cli.routes(), json, cli.hud_top_offset).await;
+        return doctor::run(cli.routes(), json, cli.desktop_file(), cli.hud_top_offset).await;
     }
     let config = cli.routes()?;
     let models = routing::build_models(&config)?;
+    // Nothing is drawn over a desktop that can only be observed.
+    let observe_only = cli.desktop_file().is_some();
+    if observe_only && matches!(cli.command, Command::Bench { gui: true, .. }) {
+        return Err(
+            "--gui moves the pointer, and a --desktop-config desktop is observe-only".into(),
+        );
+    }
     #[cfg(target_os = "linux")]
-    let desktop = linux_desktop(&cli.command)?;
+    let desktop: Arc<dyn DesktopBackend> = match cli.desktop_file() {
+        Some(file) => Arc::new(desktop::CustomDesktop::from_file(file)?),
+        None => linux_desktop(&cli.command)?,
+    };
     #[cfg(not(target_os = "linux"))]
     let desktop = desktop::platform_desktop()?;
     let hud_top_offset = cli.hud_top_offset;
@@ -390,8 +433,15 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
-            let control = session(desktop, models, headless, !text_only, hud_top_offset).await?;
-            let result = interactive::run(&control, prompt).await;
+            let control = session(
+                desktop,
+                models,
+                headless || observe_only,
+                !text_only,
+                hud_top_offset,
+            )
+            .await?;
+            let result = interactive::run(&control, prompt, !observe_only).await;
             control.stop().await?;
             result?;
         }
@@ -425,7 +475,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             }
         }
         Command::Mcp { headless, .. } => {
-            let headless = headless || !desktop.capabilities().capture;
+            let headless = headless || observe_only || !desktop.capabilities().capture;
             let control = session(desktop, models, headless, false, hud_top_offset).await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
@@ -473,8 +523,14 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
         if let Some(session) = cli.session {
             command.extend([PathBuf::from("--session"), PathBuf::from(session.id())]);
         }
-        if let Some(file) = cli.config {
+        if let Some(file) = &cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
+        }
+        if let Some(file) = cli.desktop_file() {
+            command.extend([
+                PathBuf::from("--desktop-config"),
+                std::path::absolute(file)?,
+            ]);
         }
         if cli.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
             command.extend([
@@ -511,7 +567,11 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
 }
 
 fn main() -> ExitCode {
-    match dispatch(Cli::parse()) {
+    let cli = Cli::parse();
+    if let Err(error) = cli.check() {
+        error.exit();
+    }
+    match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("DeskDive: {e}");
@@ -535,6 +595,28 @@ mod tests {
     use deskdive::session::{Control, How, Outcome, Session};
 
     use super::*;
+
+    #[test]
+    fn a_desktop_file_and_a_session_conflict_wherever_they_are_written() {
+        let f = "desktop.toml";
+        for args in [
+            vec!["--session", "x11", "mcp", "--desktop-config", f],
+            vec!["--desktop-config", f, "mcp", "--session", "x11"],
+            vec!["mcp", "--desktop-config", f, "--session", "wayland"],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("deskdive").chain(args.clone())).unwrap();
+            let error = cli.check().unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+        for args in [
+            vec!["--session", "x11", "mcp"],
+            vec!["--desktop-config", f, "mcp"],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("deskdive").chain(args)).unwrap();
+            assert!(cli.check().is_ok());
+        }
+    }
 
     #[test]
     fn mcp_never_asks_even_on_a_terminal_but_interactive_commands_do() {

@@ -32,6 +32,15 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
         None
     }
     fn record(&self, _primitive: Primitive) {}
+
+    /// The driver that runs exactly one observation: its `monitors()`,
+    /// `capture()` and `active_window()` calls. A driver that keeps anything
+    /// between those calls keeps it here, per observation, never in what
+    /// clones share. `cancel` is cancelled when the observation is abandoned,
+    /// and its blocking work should then stop rather than start more.
+    fn for_observation(&self, _cancel: CancellationToken) -> Self {
+        self.clone()
+    }
 }
 
 pub(super) async fn type_chars(
@@ -290,8 +299,12 @@ impl<D: Driver> Action<'_, D> {
 
 impl<D: Driver> DesktopBackend for D {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
-        let driver = self.clone();
+        let cancel = CancellationToken::new();
+        let driver = self.for_observation(cancel.clone());
         Box::pin(async move {
+            // A blocking worker cannot be aborted, so dropping this future
+            // (a stop or a cancel) tells it to stop instead.
+            let _abandoned = cancel.drop_guard();
             tokio::task::spawn_blocking(move || observe(&driver, request))
                 .await
                 .map_err(|e| DesktopError::Backend(e.to_string()))?

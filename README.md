@@ -133,6 +133,20 @@ Wayland support is in development and feature-gated: build with `--features wayl
 
 Until that lands, a Wayland desktop that also offers XWayland keeps being driven through XWayland, exactly as before, and `doctor` says so. Choose native Wayland with `--session wayland`. Without the feature, that option explains how to rebuild.
 
+### Watching a desktop with no native backend (Linux)
+
+If no backend fits your environment (a compositor without one, a VNC or RDP session, a kiosk) but a command can print a screenshot, describe it in a TOML file and pass `--desktop-config`. The model can then see and describe that desktop. It cannot click, type or open anything on it: a command that exits 0 does not show that physical input would take control back, that held keys are released on cancel, or that the HUD stays out of the capture.
+
+```sh
+deskdive doctor --desktop-config desktop.custom.example.toml
+deskdive run --text-only --desktop-config desktop.custom.example.toml
+deskdive mcp --print-config --desktop-config desktop.custom.example.toml
+```
+
+Commands are argument lists run directly, never through a shell unless you write `"sh", "-c"` yourself. [`desktop.custom.example.toml`](desktop.custom.example.toml) documents every key. Mistakes are reported with the exact key to fix.
+
+`--desktop-config` cannot be combined with `--session`, and `DESKDIVE_SESSION` is ignored with it: this desktop is neither X11 nor Wayland, so there is no display server to choose.
+
 ---
 
 ## How DeskDive works

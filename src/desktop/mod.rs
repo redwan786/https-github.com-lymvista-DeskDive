@@ -9,6 +9,8 @@ use thiserror::Error;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+pub mod custom;
 mod driver;
 pub mod fake;
 mod geometry;
@@ -23,6 +25,8 @@ pub(crate) mod win32;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+#[cfg(target_os = "linux")]
+pub use custom::CustomDesktop;
 use driver::{DesktopCore, Driver};
 pub use fake::FakeDesktop;
 pub use geometry::{CoordinateMapper, LogicalPoint};

@@ -38,7 +38,13 @@ fn show(state: SessionState) {
     eprintln!("{text}");
 }
 
-pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), Error> {
+/// `escape_hint` is false where Escape cannot stop anything, because no input is
+/// watched (a desktop that can only be observed).
+pub async fn run(
+    control: &ControlHandle,
+    prompt: Option<String>,
+    escape_hint: bool,
+) -> Result<(), Error> {
     let mut events = control.events().await?;
     let mut lines = console()?;
     let state = control.status().await?.state;
@@ -46,7 +52,11 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
     let mut writing = false;
     let mut failed = false;
     let mut pending = prompt.is_some();
-    eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
+    if escape_hint {
+        eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
+    } else {
+        eprintln!("Type a command, /resume or quit.");
+    }
     show(state);
     if state == SessionState::Terminated {
         return Ok(());

@@ -1,0 +1,61 @@
+# An observe-only desktop. Use it when no native backend fits (a compositor
+# without one, a VNC or RDP session, a kiosk) but some command can print a
+# screenshot:
+#
+#   deskdive doctor --desktop-config desktop.custom.example.toml
+#   deskdive run --desktop-config desktop.custom.example.toml --text-only
+#
+# DeskDive can look at this desktop and describe it. It cannot click, type or
+# open anything on it: a command that exits 0 does not show that physical input
+# would take control back, that a held key is released on cancel, or that
+# DeskDive's own HUD stays out of the picture.
+#
+# Every command is a list of arguments run directly. No shell is involved, so
+# nothing in a screenshot or a model reply can be turned into a command. If you
+# want a pipeline, say so: ["sh", "-c", "grim - | something"]. On a timeout only
+# the command itself is killed, so end such a script with `exec`:
+# ["sh", "-c", "prepare && exec grim -"].
+
+name = "grim on Wayland"
+
+# Longest any one command may run before it is killed. Default 5000.
+timeout_ms = 5000
+
+[observe]
+# Required. Prints a PNG or JPEG of the screen on stdout (at most 64 MiB).
+#
+# With no `monitors` command the screen is treated as one monitor, as large as
+# the picture. Whatever size the picture is, that is what the model gets, shrunk
+# to fit its input. A very large desktop therefore reads poorly: see the second
+# recipe below.
+capture = ["grim", "-"]
+
+# Optional. Prints a JSON array of monitors, in physical pixels:
+#   [{"id":"DP-1","bounds":{"x":0,"y":0,"width":3840,"height":2160},
+#     "scale_factor":1.5,"primary":true}]
+# When this is given, `capture` may also use these placeholders, each filling
+# part of one argument, to learn which region is wanted:
+#   {x} {y} {width} {height}
+# and it may print either that region or the whole desktop, which DeskDive then
+# cuts up itself.
+# monitors = ["my-monitors-script"]
+
+# Optional. Prints a JSON object for the focused window, or null.
+#   {"id":"0x1","title":"Notes","app":"obsidian"}
+# Here for Hyprland:
+active_window = ["sh", "-c", "hyprctl -j activewindow | jq -c 'if .address then {id: .address, title: .title, app: .class} else null end'"]
+
+# ---------------------------------------------------------------------------
+# Second recipe: watch ONE monitor at its full resolution.
+#
+# On several large monitors the whole-desktop picture is shrunk until text is
+# unreadable. Telling DeskDive the desktop is just one monitor fixes that. Swap
+# in these two lines (and change DP-4 to your output, see `hyprctl monitors`):
+#
+# capture  = ["grim", "-o", "DP-4", "-"]
+# monitors = ["sh", "-c", "hyprctl -j monitors | jq -c --arg m DP-4 '[.[] | select(.name == $m) | {id: .name, bounds: {x: 0, y: 0, width: .width, height: .height}, scale_factor: .scale, primary: true}]'"]
+#
+# (`x: 0, y: 0` is deliberate: the desktop DeskDive sees is that one monitor.
+# Rotated outputs need width and height swapped. Hyprland reports `width` and
+# `height` unrotated, so for a `transform` of 1, 3, 5 or 7 (90 or 270 degrees,
+# flipped or not) use `width: .height, height: .width` in the script above.)
