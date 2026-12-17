@@ -542,6 +542,35 @@ fn choosing_wayland_selects_the_native_path_even_beside_xwayland() {
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 #[test]
+fn gnome_doctor_reports_portal_failure_without_suggesting_grim() {
+    let home = tempfile::tempdir().unwrap();
+    let wayland = fake_wayland();
+    let report = doctor_with(
+        home.path(),
+        &[
+            ("XDG_RUNTIME_DIR", wayland.dir.path().to_str().unwrap()),
+            ("WAYLAND_DISPLAY", "wayland-test"),
+            ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME"),
+            (
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/deskdive-test-bus",
+            ),
+        ],
+        &["--session", "wayland"],
+    );
+    let capture = check(&report, "Wayland capture");
+    assert_eq!(capture["ok"], false);
+    assert!(
+        capture["detail"]
+            .as_str()
+            .unwrap()
+            .contains("ScreenCast portal")
+    );
+    assert!(capture["fix"].as_str().unwrap().contains("PipeWire"));
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[test]
 fn kde_wayland_doctor_asks_for_spectacle_instead_of_grim() {
     let home = tempfile::tempdir().unwrap();
     let wayland = fake_wayland();

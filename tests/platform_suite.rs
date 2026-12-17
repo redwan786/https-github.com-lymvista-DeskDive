@@ -572,6 +572,13 @@ mod wayland_tests {
             return;
         }
         let tool = deskdive::desktop::wayland::CaptureTool::detect();
+        // A live portal probe opens a consent dialog and can rotate the restore token.
+        if tool == deskdive::desktop::wayland::CaptureTool::Portal {
+            eprintln!(
+                "Use deskdive doctor --session wayland to test portal sharing interactively."
+            );
+            return;
+        }
         let mut commands: Vec<&str> = tool.command().into_iter().collect();
         if tool == deskdive::desktop::wayland::CaptureTool::KWin {
             // The test binary is not named deskdive, so KWin ScreenShot2

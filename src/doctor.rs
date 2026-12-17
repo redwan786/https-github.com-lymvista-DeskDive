@@ -167,20 +167,27 @@ fn extensions(report: &mut Report) {
 #[cfg(target_os = "linux")]
 async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     use deskdive::session::Session;
+    let fix = "check the ScreenCast portal and PipeWire, install grim on wlroots, or run deskdive register on KDE Plasma";
     #[cfg(feature = "wayland")]
-    {
+    let fix = {
         use deskdive::desktop::wayland::CaptureTool;
-        if CaptureTool::detect() == CaptureTool::KWin {
-            let registration = deskdive::desktop::kwin::inspect_current();
-            report.check(
-                "KWin desktop entry",
-                registration.ok,
-                registration.detail,
-                registration.fix.unwrap_or_default(),
-            );
+        match CaptureTool::detect() {
+            CaptureTool::KWin => {
+                let registration = deskdive::desktop::kwin::inspect_current();
+                report.check(
+                    "KWin desktop entry",
+                    registration.ok,
+                    registration.detail,
+                    registration.fix.unwrap_or_default(),
+                );
+                "install spectacle on KDE Plasma and run deskdive register"
+            }
+            CaptureTool::Portal => {
+                "check PipeWire and the ScreenCast portal, then share a monitor in the system dialog"
+            }
+            _ => fix,
         }
-    }
-    let fix = "install a Wayland capture tool (grim on wlroots, or spectacle on KDE Plasma); on KDE run deskdive register";
+    };
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
         Ok(desktop) => desktop,
         Err(e) => {

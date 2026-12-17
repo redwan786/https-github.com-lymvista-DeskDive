@@ -11,6 +11,9 @@ license = "MIT OR Apache-2.0"
 [features]
 default = []
 wayland = [
+    "dep:ashpd",
+    "dep:pipewire",
+    "dep:tempfile",
     "dep:libc",
     "dep:wayland-client",
     "dep:wayland-protocols",
@@ -42,6 +45,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.3", features = ["screencast"], optional = true }
+pipewire = { version = "0.10.1", optional = true }
+tempfile = { version = "3", optional = true }
 libc = { version = "0.2", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable", "staging"] }

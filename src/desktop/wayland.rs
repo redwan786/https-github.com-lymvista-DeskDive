@@ -1,7 +1,10 @@
 //! Optional, capture-only Wayland path. Compositors differ in how they expose
 //! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
 //! serves screenshots over `org.kde.KWin.ScreenShot2` (with Spectacle as a
-//! fallback). No global input capabilities are assumed in a Wayland session.
+//! fallback). GNOME uses the ScreenCast portal and PipeWire.
+//! No global input capabilities are assumed in a Wayland session.
+
+mod portal;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -32,6 +35,7 @@ pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
     monitors: Arc<Mutex<Vec<WaylandMonitor>>>,
     capture: Arc<Mutex<CaptureTool>>,
+    portal: Option<Arc<portal::Capture>>,
 }
 
 pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
@@ -42,6 +46,7 @@ pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureTool {
     Grim,
+    Portal,
     KWin,
     Spectacle,
 }
@@ -49,7 +54,7 @@ pub enum CaptureTool {
 impl CaptureTool {
     /// KWin does not implement wlr-screencopy, so KDE sessions call KWin's
     /// ScreenShot2 D-Bus interface directly (falling back to Spectacle).
-    /// Everything else uses grim, the wlroots screencopy client.
+    /// GNOME uses the ScreenCast portal. wlroots keeps using grim.
     pub fn detect() -> Self {
         Self::detect_from(
             std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
@@ -95,6 +100,8 @@ impl CaptureTool {
         {
             return if mentions_kde(current) {
                 Self::KWin
+            } else if current.split(':').any(|p| p.eq_ignore_ascii_case("GNOME")) {
+                Self::Portal
             } else {
                 Self::Grim
             };
@@ -103,6 +110,8 @@ impl CaptureTool {
             || kde_full_session.is_some_and(|value| value.eq_ignore_ascii_case("true"))
         {
             Self::KWin
+        } else if desktop_session.is_some_and(|s| s.eq_ignore_ascii_case("gnome")) {
+            Self::Portal
         } else {
             Self::Grim
         }
@@ -111,6 +120,7 @@ impl CaptureTool {
     pub fn name(self) -> &'static str {
         match self {
             Self::Grim => "grim",
+            Self::Portal => "ScreenCast portal / PipeWire",
             Self::KWin => "KWin ScreenShot2",
             Self::Spectacle => "spectacle",
         }
@@ -120,7 +130,7 @@ impl CaptureTool {
     pub fn command(self) -> Option<&'static str> {
         match self {
             Self::Grim => Some("grim"),
-            Self::KWin => None,
+            Self::KWin | Self::Portal => None,
             Self::Spectacle => Some("spectacle"),
         }
     }
@@ -132,6 +142,7 @@ impl CaptureTool {
                  (pacman -S grim, apt install grim, dnf install grim)"
             }
             Self::KWin => "KWin ScreenShot2 is not available",
+            Self::Portal => "ScreenCast portal is not available",
             Self::Spectacle => {
                 "screen capture on KDE Wayland needs `spectacle`. Install it with your package manager \
                  (pacman -S spectacle, apt install spectacle, dnf install spectacle)"
@@ -146,6 +157,7 @@ impl CaptureTool {
             // `doctor` and the session.
             Self::Grim => Duration::from_secs(10),
             Self::KWin => KWIN_TIMEOUT,
+            Self::Portal => portal::TIMEOUT,
             // Spectacle starts a Qt process and PNG-encodes the whole desktop,
             // which takes a few seconds on a large multi-monitor setup.
             Self::Spectacle => Duration::from_secs(30),
@@ -208,6 +220,9 @@ pub(super) fn output_within(
 fn frame(tool: CaptureTool) -> Result<RgbaImage, DesktopError> {
     match tool {
         CaptureTool::Grim => grim_frame(),
+        CaptureTool::Portal => Err(DesktopError::Backend(
+            "portal capture needs a session".into(),
+        )),
         CaptureTool::KWin => Err(DesktopError::Backend(
             "KWin capture needs a monitor name".into(),
         )),
@@ -262,7 +277,7 @@ fn grim_exit_error(status: &std::process::ExitStatus, stderr: &[u8]) -> DesktopE
     if detail.contains("wlr-screencopy") {
         DesktopError::Unavailable(format!(
             "this compositor does not support wlr-screencopy, which grim requires; \
-             DeskDive's Wayland capture currently needs a wlroots compositor or KDE Plasma: {detail}"
+             use grim on wlroots or try the ScreenCast portal: {detail}"
         ))
     } else {
         exit_error(CaptureTool::Grim, status, stderr.as_bytes())
@@ -1183,10 +1198,25 @@ fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
 impl WaylandDesktop {
     pub fn new() -> Result<Self, DesktopError> {
         let detected = CaptureTool::detect();
+        if detected == CaptureTool::Portal {
+            return portal::open();
+        }
         if detected == CaptureTool::KWin {
             return Self::new_kwin();
         }
-        let probe = frame(CaptureTool::Grim)?;
+        let probe = match grim_frame() {
+            Ok(image) => image,
+            Err(DesktopError::Unavailable(reason))
+                if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+                    && (reason == CaptureTool::Grim.install_hint()
+                        || reason.contains("wlr-screencopy")
+                        || reason.contains("doesn't support the screen capture protocol")) =>
+            {
+                return portal::open()
+                    .map_err(|error| DesktopError::Unavailable(format!("{reason}; {error}")));
+            }
+            Err(error) => return Err(error),
+        };
         let bounds = extent(&probe);
         let monitor = WaylandMonitor {
             info: MonitorInfo {
@@ -1200,6 +1230,7 @@ impl WaylandDesktop {
         Ok(Self {
             core: Arc::default(),
             monitors: Arc::new(Mutex::new(vec![monitor])),
+            portal: None,
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
         })
     }
@@ -1229,6 +1260,7 @@ impl WaylandDesktop {
                 return Ok(Self {
                     core: Arc::default(),
                     monitors: Arc::new(Mutex::new(vec![monitor])),
+                    portal: None,
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
                 });
             }
@@ -1238,6 +1270,7 @@ impl WaylandDesktop {
             Ok(monitors) => Ok(Self {
                 core: Arc::default(),
                 monitors: Arc::new(Mutex::new(monitors)),
+                portal: None,
                 capture: Arc::new(Mutex::new(CaptureTool::KWin)),
             }),
             Err(primary) if kwin_error_is_unavailable(&primary) => {
@@ -1254,6 +1287,7 @@ impl WaylandDesktop {
                 Ok(Self {
                     core: Arc::default(),
                     monitors: Arc::new(Mutex::new(monitors)),
+                    portal: None,
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
                 })
             }
@@ -1283,6 +1317,11 @@ impl Driver for WaylandDesktop {
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
         let tool = *self.capture.lock().unwrap();
         match tool {
+            CaptureTool::Portal => self
+                .portal
+                .as_ref()
+                .unwrap()
+                .capture(&self.monitors.lock().unwrap(), bounds),
             CaptureTool::Grim => {
                 let image = frame(CaptureTool::Grim)?;
                 if let Some(monitor) = self.monitors.lock().unwrap().first_mut() {
@@ -1380,13 +1419,22 @@ mod tests {
                 },
                 logical: bounds,
             }])),
+            portal: None,
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
         }
     }
 
     #[test]
-    fn kde_sessions_use_kwin_and_others_use_grim() {
+    fn capture_tool_follows_the_active_compositor() {
         use CaptureTool::{Grim, KWin};
+        assert_eq!(
+            CaptureTool::from_session(Some("ubuntu:GNOME"), None, None),
+            CaptureTool::Portal
+        );
+        assert_eq!(
+            CaptureTool::detect_from(Some("GNOME"), None, None, None, Some("sway")),
+            Grim
+        );
         for (current, session, full) in [
             (Some("KDE"), None, None),
             (Some("KDE:GNOME"), None, None),
@@ -1409,7 +1457,6 @@ mod tests {
         for (current, session, full) in [
             (Some("Hyprland"), None, None),
             (Some("sway"), None, None),
-            (Some("GNOME"), Some("gnome"), Some("false")),
             (Some("sway"), Some("plasma"), Some("true")),
             (None, None, None),
         ] {
