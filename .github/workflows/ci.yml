@@ -43,7 +43,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth alsa-utils
+          sudo apt-get install -y xvfb xauth alsa-utils libpipewire-0.3-dev libclang-dev
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features wayland -- -D warnings
       - run: xvfb-run -a cargo test --locked

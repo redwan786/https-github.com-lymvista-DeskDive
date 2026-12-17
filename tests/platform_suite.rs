@@ -572,6 +572,13 @@ mod wayland_tests {
             return;
         }
         let tool = deskdive::desktop::wayland::CaptureTool::detect();
+        // A live portal probe opens a consent dialog and can rotate the restore token.
+        if tool == deskdive::desktop::wayland::CaptureTool::Portal {
+            eprintln!(
+                "Use deskdive doctor --session wayland to test portal sharing interactively."
+            );
+            return;
+        }
         let mut commands: Vec<&str> = tool.command().into_iter().collect();
         if tool == deskdive::desktop::wayland::CaptureTool::KWin {
             // The test binary is not named deskdive, so KWin ScreenShot2
@@ -599,9 +606,10 @@ mod wayland_tests {
         let caps = d.capabilities();
         assert!(caps.capture && !o.monitors.is_empty());
         assert!(o.frame.width() <= 480 && o.frame.height() <= 270);
-        // Input is not implemented yet. This pins that honesty: nothing may
-        // claim a capability the backend cannot deliver.
-        assert!(!caps.input_injection && !caps.physical_input_monitoring);
+        assert!(!caps.input_injection);
+        if std::env::var("DESKDIVE_WAYLAND_MONITOR").as_deref() != Ok("1") {
+            assert!(!caps.physical_input_monitoring);
+        }
         eprintln!("Wayland {caps:?}, {} monitor(s)", o.monitors.len());
     }
 }

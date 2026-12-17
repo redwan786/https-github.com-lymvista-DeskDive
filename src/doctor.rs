@@ -162,25 +162,57 @@ fn extensions(report: &mut Report) {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn wayland_monitoring(report: &mut Report) {
+    let name = "Physical input monitoring";
+    match deskdive::desktop::wayland::monitoring_status() {
+        None => report.check(
+            name,
+            false,
+            "disabled (opt-in)",
+            "set DESKDIVE_WAYLAND_MONITOR=1 to enable read-only evdev takeover and double-Escape",
+        ),
+        Some(Ok(())) => report.check(
+            name,
+            true,
+            "evdev keyboard and pointer readable (exclusive grabs can block events)",
+            "",
+        ),
+        Some(Err(error)) => report.check(
+            name,
+            false,
+            format!("evdev: {error}"),
+            "check read access to /dev/input/event* for the local keyboard and pointer, then restart DeskDive",
+        ),
+    }
+}
+
 /// Wayland has no X11 extensions to probe and no native overlay yet, so it
 /// reports the parts that exist and says plainly which do not.
 #[cfg(target_os = "linux")]
 async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     use deskdive::session::Session;
+    let fix = "check the ScreenCast portal and PipeWire, install grim on wlroots, or run deskdive register on KDE Plasma";
     #[cfg(feature = "wayland")]
-    {
+    let fix = {
         use deskdive::desktop::wayland::CaptureTool;
-        if CaptureTool::detect() == CaptureTool::KWin {
-            let registration = deskdive::desktop::kwin::inspect_current();
-            report.check(
-                "KWin desktop entry",
-                registration.ok,
-                registration.detail,
-                registration.fix.unwrap_or_default(),
-            );
+        match CaptureTool::detect() {
+            CaptureTool::KWin => {
+                let registration = deskdive::desktop::kwin::inspect_current();
+                report.check(
+                    "KWin desktop entry",
+                    registration.ok,
+                    registration.detail,
+                    registration.fix.unwrap_or_default(),
+                );
+                "install spectacle on KDE Plasma and run deskdive register"
+            }
+            CaptureTool::Portal => {
+                "check PipeWire and the ScreenCast portal, then share a monitor in the system dialog"
+            }
+            _ => fix,
         }
-    }
-    let fix = "install a Wayland capture tool (grim on wlroots, or spectacle on KDE Plasma); on KDE run deskdive register";
+    };
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
         Ok(desktop) => desktop,
         Err(e) => {
@@ -213,6 +245,32 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             ),
             "",
         );
+    }
+    #[cfg(feature = "wayland")]
+    if via == deskdive::desktop::wayland::CaptureTool::Portal.name() {
+        use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
+        let devices = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            RemoteDesktop::new().await?.available_device_types().await
+        })
+        .await;
+        let available = matches!(devices, Ok(Ok(types)) if types.contains(DeviceType::KEYBOARD | DeviceType::POINTER));
+        report.check(
+            "RemoteDesktop portal",
+            available,
+            if available {
+                "keyboard and pointer advertised (no control requested)"
+            } else {
+                "keyboard and pointer unavailable"
+            },
+            "check the RemoteDesktop portal implementation for your compositor",
+        );
+        report.check(
+            "Input injection",
+            false,
+            "disabled pending local HUD Stop and physical Confirm support",
+            "use observation-only mode",
+        );
+        return Ok(());
     }
     report.check(
         "Input injection",
@@ -274,6 +332,8 @@ async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), su
                     report.check("Display control", true, note, "");
                 }
                 if control.backend == Session::Wayland {
+                    #[cfg(feature = "wayland")]
+                    wayland_monitoring(report);
                     return wayland_display(report).await;
                 }
             }
