@@ -19,6 +19,7 @@ use dialogue::{BrainStep, Destination, Dialogue, Microphone};
 mod feedback;
 use feedback::ActionFeedback;
 mod review;
+mod wake;
 use review::Pending;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
@@ -121,6 +122,7 @@ pub(super) struct Owner {
     hud_command: Option<Arc<str>>,
     hud_seq: Arc<AtomicU64>,
     has_partial: bool,
+    wake: wake::WakeGate,
     review_observation: Option<u64>,
     instant_turn: bool,
     audio_queue: VecDeque<Vec<i16>>,
@@ -166,6 +168,7 @@ impl Owner {
             hud_command: None,
             hud_seq: Arc::default(),
             has_partial: false,
+            wake: wake::WakeGate::from_env(),
             review_observation: None,
             instant_turn: false,
             audio_queue: VecDeque::new(),

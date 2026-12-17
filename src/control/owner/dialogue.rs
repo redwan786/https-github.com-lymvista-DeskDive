@@ -677,6 +677,9 @@ impl Owner {
     pub(super) async fn speech_event(&mut self, event: Option<Result<SpeechEvent, ModelError>>) {
         let prompt = match event {
             Some(Ok(SpeechEvent::Partial(text))) => {
+                if self.wake.sleeping() {
+                    return;
+                }
                 self.partial(text);
                 return;
             }
@@ -685,6 +688,20 @@ impl Owner {
                 if text.trim().is_empty() {
                     return;
                 }
+                let text = match self.wake.hear(&text) {
+                    super::wake::Heard::Command(text) => text,
+                    super::wake::Heard::Woke => {
+                        tracing::info!("Wake phrase heard, listening for commands.");
+                        self.partial("Listening for commands".into());
+                        return;
+                    }
+                    super::wake::Heard::Slept => {
+                        tracing::info!("Goodbye phrase heard, sleeping.");
+                        self.partial("Asleep until the wake phrase".into());
+                        return;
+                    }
+                    super::wake::Heard::Ignored => return,
+                };
                 if self.status.state == Running
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {
@@ -729,6 +746,9 @@ impl Owner {
                 BrainInput::Audio(onset)
             }
             Some(Ok(SpeechEvent::SpeechStarted)) => {
+                if self.wake.sleeping() {
+                    return;
+                }
                 self.partial(String::new());
                 if self.status.state == Running {
                     self.interrupt_speech().await;
