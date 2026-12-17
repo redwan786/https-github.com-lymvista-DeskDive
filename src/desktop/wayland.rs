@@ -3,6 +3,9 @@
 //! serves screenshots over `org.kde.KWin.ScreenShot2` (with Spectacle as a
 //! fallback). No global input capabilities are assumed in a Wayland session.
 
+mod physical;
+pub use physical::monitoring_status;
+
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::AsFd;
@@ -27,9 +30,15 @@ struct WaylandMonitor {
     logical: Rect,
 }
 
+#[derive(Default)]
+struct WaylandCore {
+    desktop: DesktopCore,
+    monitoring: physical::Monitoring,
+}
+
 #[derive(Clone)]
 pub struct WaylandDesktop {
-    core: Arc<DesktopCore>,
+    core: Arc<WaylandCore>,
     monitors: Arc<Mutex<Vec<WaylandMonitor>>>,
     capture: Arc<Mutex<CaptureTool>>,
 }
@@ -1264,7 +1273,7 @@ impl WaylandDesktop {
 
 impl Driver for WaylandDesktop {
     fn core(&self) -> &DesktopCore {
-        &self.core
+        &self.core.desktop
     }
 
     fn capture_backend(&self) -> Option<&'static str> {
@@ -1341,13 +1350,12 @@ impl Driver for WaylandDesktop {
         Err(unavailable())
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        // No physical input monitoring is claimed, so there is nothing to report.
-        // An error here would end the whole session, including observation.
-        Box::pin(futures::stream::pending())
+        self.core.monitoring.subscribe()
     }
     fn caps(&self) -> Capabilities {
         Capabilities {
             capture: true,
+            physical_input_monitoring: self.core.monitoring.available(),
             ..Capabilities::default()
         }
     }
@@ -1370,7 +1378,10 @@ mod tests {
             height: 1,
         };
         WaylandDesktop {
-            core: Arc::default(),
+            core: Arc::new(WaylandCore {
+                desktop: DesktopCore::default(),
+                monitoring: physical::Monitoring::disabled(),
+            }),
             monitors: Arc::new(Mutex::new(vec![WaylandMonitor {
                 info: MonitorInfo {
                     id: "wayland".into(),

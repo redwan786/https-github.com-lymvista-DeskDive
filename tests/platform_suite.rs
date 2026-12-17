@@ -599,9 +599,10 @@ mod wayland_tests {
         let caps = d.capabilities();
         assert!(caps.capture && !o.monitors.is_empty());
         assert!(o.frame.width() <= 480 && o.frame.height() <= 270);
-        // Input is not implemented yet. This pins that honesty: nothing may
-        // claim a capability the backend cannot deliver.
-        assert!(!caps.input_injection && !caps.physical_input_monitoring);
+        assert!(!caps.input_injection);
+        if std::env::var("DESKDIVE_WAYLAND_MONITOR").as_deref() != Ok("1") {
+            assert!(!caps.physical_input_monitoring);
+        }
         eprintln!("Wayland {caps:?}, {} monitor(s)", o.monitors.len());
     }
 }

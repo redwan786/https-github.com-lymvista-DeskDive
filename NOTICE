@@ -31,6 +31,12 @@ Visual motor observations and timed pointer actions. Apache-2.0.
 
 Rust dependencies
 -----------------
+inotify 0.11.5 and inotify-sys 0.1.8
+Copyright (c) Hanno Braun and contributors
+https://github.com/hannobraun/inotify-rs
+https://github.com/hannobraun/inotify-sys
+Optional Linux input device hotplug monitoring. ISC.
+
 tiny-skia 0.12.0
 Copyright (c) 2011 Google Inc. All rights reserved.
 Copyright (c) 2020 Yevhenii Reizner All rights reserved.
@@ -66,5 +72,6 @@ OPENDIVE, Steelman-Labs/dexter, self_cell and r-efi as indicated above.
 THIRD_PARTY_LICENSES/OFL-1.1.txt applies to JetBrains Mono, Plus Jakarta Sans,
 and Space Grotesk under site/assets/fonts/.
 THIRD_PARTY_LICENSES/open-skydive-MIT.txt
+THIRD_PARTY_LICENSES/inotify-ISC.txt
 THIRD_PARTY_LICENSES/freefall-MIT.txt
 THIRD_PARTY_LICENSES/tiny-skia-BSD-3-Clause.txt

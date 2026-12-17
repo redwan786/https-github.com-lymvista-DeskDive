@@ -162,6 +162,31 @@ fn extensions(report: &mut Report) {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn wayland_monitoring(report: &mut Report) {
+    let name = "Physical input monitoring";
+    match deskdive::desktop::wayland::monitoring_status() {
+        None => report.check(
+            name,
+            false,
+            "disabled (opt-in)",
+            "set DESKDIVE_WAYLAND_MONITOR=1 to enable read-only evdev takeover and double-Escape",
+        ),
+        Some(Ok(())) => report.check(
+            name,
+            true,
+            "evdev keyboard and pointer readable (exclusive grabs can block events)",
+            "",
+        ),
+        Some(Err(error)) => report.check(
+            name,
+            false,
+            format!("evdev: {error}"),
+            "check read access to /dev/input/event* for the local keyboard and pointer, then restart DeskDive",
+        ),
+    }
+}
+
 /// Wayland has no X11 extensions to probe and no native overlay yet, so it
 /// reports the parts that exist and says plainly which do not.
 #[cfg(target_os = "linux")]
@@ -274,6 +299,8 @@ async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), su
                     report.check("Display control", true, note, "");
                 }
                 if control.backend == Session::Wayland {
+                    #[cfg(feature = "wayland")]
+                    wayland_monitoring(report);
                     return wayland_display(report).await;
                 }
             }

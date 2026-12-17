@@ -12,6 +12,8 @@ license = "MIT OR Apache-2.0"
 default = []
 wayland = [
     "dep:libc",
+    "dep:evdev",
+    "dep:inotify",
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:zbus",
@@ -43,6 +45,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
+evdev = { version = "0.13.2", optional = true, features = ["tokio"] }
+inotify = { version = "0.11", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable", "staging"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }

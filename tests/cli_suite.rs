@@ -331,6 +331,7 @@ fn doctor_with(home: &std::path::Path, env: &[(&str, &str)], extra: &[&str]) -> 
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
         .env_remove("XDG_SESSION_TYPE")
+        .env_remove("DESKDIVE_WAYLAND_MONITOR")
         .env_remove("XDG_CURRENT_DESKTOP")
         .env_remove("XDG_DATA_HOME")
         .env("XDG_DATA_DIRS", home.join("data-dirs"))
@@ -503,6 +504,20 @@ fn a_wayland_desktop_with_xwayland_is_reported_as_wayland_but_still_driven_throu
     );
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[test]
+fn wayland_monitoring_requires_an_explicit_one() {
+    let home = tempfile::tempdir().unwrap();
+    let report = doctor_with(
+        home.path(),
+        &[("DESKDIVE_WAYLAND_MONITOR", "true")],
+        &["--session", "wayland"],
+    );
+    let monitoring = check(&report, "Physical input monitoring");
+    assert_eq!(monitoring["ok"], false);
+    assert_eq!(monitoring["detail"], "disabled (opt-in)");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn choosing_wayland_selects_the_native_path_even_beside_xwayland() {
@@ -524,6 +539,14 @@ fn choosing_wayland_selects_the_native_path_even_beside_xwayland() {
             .all(|c| c["name"] != "Display control" && c["name"] != "DISPLAY")
     );
     if cfg!(feature = "wayland") {
+        let monitoring = check(&report, "Physical input monitoring");
+        assert_eq!(monitoring["ok"], false);
+        assert!(
+            monitoring["fix"]
+                .as_str()
+                .unwrap()
+                .contains("DESKDIVE_WAYLAND_MONITOR=1")
+        );
         // The native path was taken, and it says what is missing.
         let capture = check(&report, "Wayland capture");
         assert_eq!(capture["ok"], false);
