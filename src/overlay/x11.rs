@@ -366,7 +366,11 @@ impl Windows {
         .check()?;
         let pill = make(
             PILL_ATOM,
-            EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::FOCUS_CHANGE,
+            EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::BUTTON1_MOTION
+                | EventMask::KEY_PRESS
+                | EventMask::FOCUS_CHANGE,
         )?;
         conn.change_window_attributes(
             root,
@@ -582,6 +586,16 @@ impl Windows {
                         root: (e.root_x.into(), e.root_y.into()),
                         time: e.time,
                         predates: pre_marker,
+                    });
+                }
+                Event::MotionNotify(e) if e.event == self.pill.window => {
+                    inputs.push(UiInput::PointerMove {
+                        screen: (e.root_x.into(), e.root_y.into()),
+                    });
+                }
+                Event::ButtonRelease(e) if e.event == self.pill.window && e.detail == 1 => {
+                    inputs.push(UiInput::PointerUp {
+                        screen: (e.root_x.into(), e.root_y.into()),
                     });
                 }
                 Event::KeyPress(e) if e.event == self.pill.window && self.target.is_some() => {

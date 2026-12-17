@@ -17,7 +17,7 @@ use windows_sys::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -42,6 +42,7 @@ fn backend(error: io::Error) -> OverlayError {
 struct Pending {
     inputs: Vec<UiInput>,
     high_surrogate: Option<u16>,
+    dragging_hwnd: Option<HWND>,
 }
 
 impl Pending {
@@ -79,7 +80,57 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_LBUTTONDOWN if !is_own_input() => {
             let x = i32::from(lp as i16);
             let y = i32::from((lp >> 16) as i16);
-            PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Click(x, y)));
+            let mut p = POINT::default();
+            if unsafe { GetCursorPos(&mut p) } != 0 {
+                unsafe { SetCapture(hwnd) };
+                PENDING.with_borrow_mut(|state| {
+                    state.dragging_hwnd = Some(hwnd);
+                    state.inputs.push(UiInput::PointerDown {
+                        local: (x, y),
+                        screen: (p.x, p.y),
+                    });
+                });
+            } else {
+                PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Click(x, y)));
+            }
+        }
+        WM_MOUSEMOVE => {
+            let mut p = POINT::default();
+            PENDING.with_borrow_mut(|state| {
+                if state.dragging_hwnd == Some(hwnd) && unsafe { GetCursorPos(&mut p) } != 0 {
+                    state.inputs.push(UiInput::PointerMove {
+                        screen: (p.x, p.y),
+                    });
+                }
+            });
+        }
+        WM_LBUTTONUP => {
+            let was_dragging = PENDING.with_borrow_mut(|state| {
+                if state.dragging_hwnd == Some(hwnd) {
+                    state.dragging_hwnd = None;
+                    let mut p = POINT::default();
+                    let screen = if unsafe { GetCursorPos(&mut p) } != 0 {
+                        (p.x, p.y)
+                    } else {
+                        (0, 0)
+                    };
+                    state.inputs.push(UiInput::PointerUp { screen });
+                    true
+                } else {
+                    false
+                }
+            });
+            if was_dragging {
+                unsafe { ReleaseCapture() };
+            }
+        }
+        WM_CAPTURECHANGED => {
+            PENDING.with_borrow_mut(|state| {
+                if state.dragging_hwnd == Some(hwnd) {
+                    state.dragging_hwnd = None;
+                    state.inputs.push(UiInput::PointerCancel);
+                }
+            });
         }
         WM_CHAR if unsafe { GetFocus() } == hwnd => {
             PENDING.with_borrow_mut(|state| state.character(wp as u16));

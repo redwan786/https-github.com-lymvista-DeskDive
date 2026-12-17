@@ -107,6 +107,18 @@ pub(super) trait Surfaces {
 pub(super) enum UiInput {
     #[cfg(any(test, not(target_os = "linux")))]
     Click(i32, i32),
+    #[cfg(any(test, not(target_os = "linux")))]
+    PointerDown {
+        local: (i32, i32),
+        screen: (i32, i32),
+    },
+    PointerMove {
+        screen: (i32, i32),
+    },
+    PointerUp {
+        screen: (i32, i32),
+    },
+    PointerCancel,
     #[cfg(target_os = "linux")]
     RootClick {
         local: (i32, i32),
@@ -217,7 +229,7 @@ impl NativeOverlay {
     pub fn with_top_offset(top_offset: u32) -> ResultOf<Self> {
         Self::with_options(HudOptions {
             top_offset,
-            scale: None,
+            ..Default::default()
         })
     }
 
@@ -416,6 +428,18 @@ struct Hud<S> {
     countdown: Option<String>,
     answered: Option<u64>,
     options: HudOptions,
+    placement: Option<HudPlacement>,
+    drag: Option<DragState>,
+}
+
+struct DragState {
+    start_pointer: (i32, i32),
+    start_bounds: Rect,
+    host: Rect,
+    scale: f32,
+    top_offset: u32,
+    active: bool,
+    last_pointer: (i32, i32),
 }
 
 impl<S: Surfaces> Hud<S> {
@@ -431,7 +455,7 @@ impl<S: Surfaces> Hud<S> {
             events,
             HudOptions {
                 top_offset,
-                scale: None,
+                ..Default::default()
             },
             Shared::default(),
         )
@@ -464,6 +488,8 @@ impl<S: Surfaces> Hud<S> {
             countdown: None,
             answered: None,
             options,
+            placement: options.placement,
+            drag: None,
             shared,
             context: HudContext::default(),
             animation: Animation::default(),
@@ -680,6 +706,7 @@ impl<S: Surfaces> Hud<S> {
         if options.scale.is_none() {
             options.scale = Some(self.windows.pill_scale()?);
         }
+        options.placement = self.placement.or(options.placement);
         Ok(if self.live {
             PillLayout::live(scene, dock, options)
         } else {
@@ -832,9 +859,9 @@ impl<S: Surfaces> Hud<S> {
         root: Option<(i32, i32)>,
         time: Option<u32>,
         queued_before_marker: bool,
-    ) -> ResultOf<()> {
+    ) -> ResultOf<bool> {
         let Some(layout) = &self.layout else {
-            return Ok(());
+            return Ok(false);
         };
         let now = Instant::now();
         let delta_ms = time
@@ -897,7 +924,8 @@ impl<S: Surfaces> Hud<S> {
             && event == Some(OverlayEvent::StopClicked)
             && (!predates || stationary_stop_screen);
         if old_stop || displayed_stop || current_stop {
-            return self.emit(OverlayEvent::StopClicked);
+            self.emit(OverlayEvent::StopClicked)?;
+            return Ok(true);
         }
         if self.hidden != 0
             || predates
@@ -907,15 +935,68 @@ impl<S: Surfaces> Hud<S> {
             || self.retired
             || !self.mapped
         {
-            return Ok(());
+            return Ok(false);
         }
         if matches!(event, Some(OverlayEvent::ConfirmClicked(_))) && !confirm_settled {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(event) = event {
             self.emit(event)?;
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    fn begin_drag(&mut self, screen: (i32, i32)) -> ResultOf<()> {
+        if self.hidden != 0 || self.desired_editing || self.retired || !self.mapped {
+            return Ok(());
+        }
+        let Some(layout) = &self.layout else {
+            return Ok(());
+        };
+        let host = self.windows.pill_dock()?;
+        let top_offset = self
+            .options
+            .top_offset
+            .saturating_add(self.windows.pill_top_inset()?);
+        self.drag = Some(DragState {
+            start_pointer: screen,
+            start_bounds: layout.bounds,
+            host,
+            scale: layout.scale,
+            top_offset,
+            active: false,
+            last_pointer: screen,
+        });
         Ok(())
+    }
+
+    fn update_drag(&mut self, screen: (i32, i32), snap: bool) -> bool {
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        let dx = screen.0 - drag.start_pointer.0;
+        let dy = screen.1 - drag.start_pointer.1;
+        if !drag.active {
+            let threshold = (PillLayout::DRAG_THRESHOLD_PX * drag.scale).round().max(1.0) as i32;
+            if i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy)
+                < i64::from(threshold) * i64::from(threshold)
+            {
+                return false;
+            }
+            drag.active = true;
+        }
+        drag.last_pointer = screen;
+        self.placement = Some(PillLayout::placement_from_origin(
+            drag.host,
+            drag.start_bounds,
+            drag.scale,
+            drag.top_offset,
+            drag.start_bounds.x + dx,
+            drag.start_bounds.y + dy,
+            snap,
+        ));
+        true
     }
 
     fn poll(&mut self) -> ResultOf<()> {
@@ -943,6 +1024,31 @@ impl<S: Surfaces> Hud<S> {
                 UiInput::Click(x, y) => {
                     self.click(&state, (x, y), None, None, false)?;
                 }
+                #[cfg(any(test, not(target_os = "linux")))]
+                UiInput::PointerDown { local, screen } => {
+                    if !self.click(&state, local, None, None, false)? {
+                        self.begin_drag(screen)?;
+                    }
+                }
+                UiInput::PointerMove { screen } => {
+                    if self.update_drag(screen, false) {
+                        redraw = true;
+                    }
+                }
+                UiInput::PointerUp { screen } => {
+                    if self.update_drag(screen, true) {
+                        redraw = true;
+                    }
+                    self.drag = None;
+                }
+                UiInput::PointerCancel => {
+                    if let Some(last) = self.drag.as_ref().filter(|d| d.active).map(|d| d.last_pointer)
+                    {
+                        self.update_drag(last, true);
+                        redraw = true;
+                    }
+                    self.drag = None;
+                }
                 #[cfg(target_os = "linux")]
                 UiInput::RootClick {
                     local,
@@ -950,7 +1056,9 @@ impl<S: Surfaces> Hud<S> {
                     time,
                     predates,
                 } => {
-                    self.click(&state, local, Some(root), Some(time), predates)?;
+                    if !self.click(&state, local, Some(root), Some(time), predates)? {
+                        self.begin_drag(root)?;
+                    }
                 }
                 _ if self.hidden != 0 => {}
                 _ if self.desired_editing && !self.focused_editing => {}

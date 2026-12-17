@@ -1207,6 +1207,65 @@ async fn old_stop_is_guarded_when_redock_keeps_the_same_window_origin() {
     );
 }
 
+#[test]
+fn dragging_status_bar_moves_pill_past_threshold_and_snaps_on_release() {
+    let mut hud = live_on(1920, 96);
+    hud.windows.dock.as_mut().unwrap().height = 1080;
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    let start_bounds = hud.layout.as_ref().unwrap().bounds;
+    let status = hud.layout.as_ref().unwrap().status;
+    let drag_local = (status.x + 8, status.y + 8);
+    let drag_start = (start_bounds.x + drag_local.0, start_bounds.y + drag_local.1);
+
+    #[cfg(target_os = "linux")]
+    hud.windows.inputs.push(UiInput::RootClick {
+        local: drag_local,
+        root: drag_start,
+        time: 100,
+        predates: false,
+    });
+    #[cfg(not(target_os = "linux"))]
+    hud.windows.inputs.push(UiInput::PointerDown {
+        local: drag_local,
+        screen: drag_start,
+    });
+    // 2 px move stays below the 4 px drag threshold.
+    hud.windows.inputs.push(UiInput::PointerMove {
+        screen: (drag_start.0 + 2, drag_start.1 + 2),
+    });
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, start_bounds);
+
+    // Dragging past threshold moves the pill to a custom position.
+    hud.windows.inputs.push(UiInput::PointerMove {
+        screen: (drag_start.0 - 200, drag_start.1 + 180),
+    });
+    hud.poll().unwrap();
+    let moved = hud.layout.as_ref().unwrap().bounds;
+    assert_eq!(moved.x, start_bounds.x - 200);
+    assert_eq!(moved.y, start_bounds.y + 180);
+
+    // Releasing near bottom-left snaps to BottomLeft.
+    let bl = PillLayout::with_options(
+        hud.scene.as_ref().unwrap(),
+        hud.windows.pill_dock().unwrap(),
+        HudOptions {
+            anchor: HudAnchor::BottomLeft,
+            ..Default::default()
+        },
+    )
+    .bounds;
+    let snap_dx = bl.x - start_bounds.x + 10;
+    let snap_dy = bl.y - start_bounds.y - 10;
+    hud.windows.inputs.push(UiInput::PointerUp {
+        screen: (drag_start.0 + snap_dx, drag_start.1 + snap_dy),
+    });
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, bl);
+    assert!(events.next().now_or_never().is_none());
+}
+
 fn live_on(width: u32, dpi: u32) -> Hud<TestSurfaces> {
     let mut hud = live_hud();
     hud.windows.dock = Some(Rect {
@@ -1470,6 +1529,65 @@ fn failed_redock_keeps_the_visible_stop_active() {
 }
 
 #[test]
+fn dragging_status_bar_moves_pill_past_threshold_and_snaps_on_release() {
+    let mut hud = live_on(1920, 96);
+    hud.windows.dock.as_mut().unwrap().height = 1080;
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    let start_bounds = hud.layout.as_ref().unwrap().bounds;
+    let status = hud.layout.as_ref().unwrap().status;
+    let drag_local = (status.x + 8, status.y + 8);
+    let drag_start = (start_bounds.x + drag_local.0, start_bounds.y + drag_local.1);
+
+    #[cfg(target_os = "linux")]
+    hud.windows.inputs.push(UiInput::RootClick {
+        local: drag_local,
+        root: drag_start,
+        time: 100,
+        predates: false,
+    });
+    #[cfg(not(target_os = "linux"))]
+    hud.windows.inputs.push(UiInput::PointerDown {
+        local: drag_local,
+        screen: drag_start,
+    });
+    // 2 px move stays below the 4 px drag threshold.
+    hud.windows.inputs.push(UiInput::PointerMove {
+        screen: (drag_start.0 + 2, drag_start.1 + 2),
+    });
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, start_bounds);
+
+    // Dragging past threshold moves the pill to a custom position.
+    hud.windows.inputs.push(UiInput::PointerMove {
+        screen: (drag_start.0 - 200, drag_start.1 + 180),
+    });
+    hud.poll().unwrap();
+    let moved = hud.layout.as_ref().unwrap().bounds;
+    assert_eq!(moved.x, start_bounds.x - 200);
+    assert_eq!(moved.y, start_bounds.y + 180);
+
+    // Releasing near bottom-left snaps to BottomLeft.
+    let bl = PillLayout::with_options(
+        hud.scene.as_ref().unwrap(),
+        hud.windows.pill_dock().unwrap(),
+        HudOptions {
+            anchor: HudAnchor::BottomLeft,
+            ..Default::default()
+        },
+    )
+    .bounds;
+    let snap_dx = bl.x - start_bounds.x + 10;
+    let snap_dy = bl.y - start_bounds.y - 10;
+    hud.windows.inputs.push(UiInput::PointerUp {
+        screen: (drag_start.0 + snap_dx, drag_start.1 + snap_dy),
+    });
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, bl);
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[test]
 fn redraw_does_not_reopen_a_dismissed_editor() {
     for exit in [UiInput::FocusLost, UiInput::Escape] {
         let mut hud = live_hud();
@@ -1706,4 +1824,63 @@ fn stationary_stop_click_after_dpi_redock_but_before_marker_still_stops() {
         events.next().now_or_never().unwrap().unwrap().unwrap(),
         OverlayEvent::StopClicked
     );
+}
+
+#[test]
+fn dragging_status_bar_moves_pill_past_threshold_and_snaps_on_release() {
+    let mut hud = live_on(1920, 96);
+    hud.windows.dock.as_mut().unwrap().height = 1080;
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    let start_bounds = hud.layout.as_ref().unwrap().bounds;
+    let status = hud.layout.as_ref().unwrap().status;
+    let drag_local = (status.x + 8, status.y + 8);
+    let drag_start = (start_bounds.x + drag_local.0, start_bounds.y + drag_local.1);
+
+    #[cfg(target_os = "linux")]
+    hud.windows.inputs.push(UiInput::RootClick {
+        local: drag_local,
+        root: drag_start,
+        time: 100,
+        predates: false,
+    });
+    #[cfg(not(target_os = "linux"))]
+    hud.windows.inputs.push(UiInput::PointerDown {
+        local: drag_local,
+        screen: drag_start,
+    });
+    // 2 px move stays below the 4 px drag threshold.
+    hud.windows.inputs.push(UiInput::PointerMove {
+        screen: (drag_start.0 + 2, drag_start.1 + 2),
+    });
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, start_bounds);
+
+    // Dragging past threshold moves the pill to a custom position.
+    hud.windows.inputs.push(UiInput::PointerMove {
+        screen: (drag_start.0 - 200, drag_start.1 + 180),
+    });
+    hud.poll().unwrap();
+    let moved = hud.layout.as_ref().unwrap().bounds;
+    assert_eq!(moved.x, start_bounds.x - 200);
+    assert_eq!(moved.y, start_bounds.y + 180);
+
+    // Releasing near bottom-left snaps to BottomLeft.
+    let bl = PillLayout::with_options(
+        hud.scene.as_ref().unwrap(),
+        hud.windows.pill_dock().unwrap(),
+        HudOptions {
+            anchor: HudAnchor::BottomLeft,
+            ..Default::default()
+        },
+    )
+    .bounds;
+    let snap_dx = bl.x - start_bounds.x + 10;
+    let snap_dy = bl.y - start_bounds.y - 10;
+    hud.windows.inputs.push(UiInput::PointerUp {
+        screen: (drag_start.0 + snap_dx, drag_start.1 + snap_dy),
+    });
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, bl);
+    assert!(events.next().now_or_never().is_none());
 }
