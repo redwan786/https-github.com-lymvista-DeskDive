@@ -445,13 +445,28 @@ impl Windows {
             if !self.visible || msg!(event, c"window", Id) != self.pill.0 {
                 return false;
             }
+            let event_point = |event: Id, bounds: CGRect, scale: f64| {
+                let p = msg!(event, c"locationInWindow", CGPoint);
+                let (x, y) = appkit_geometry::local_pixel(p.x, p.y, bounds.size.height, scale);
+                let sx = (bounds.origin.x * scale).round() as i32 + x;
+                let sy = (bounds.origin.y * scale).round() as i32 + y;
+                ((x, y), (sx, sy))
+            };
             let input = match msg!(event, c"type", usize) {
                 1 => {
                     // leftMouseDown
-                    let p = msg!(event, c"locationInWindow", CGPoint);
-                    let (x, y) =
-                        appkit_geometry::local_pixel(p.x, p.y, self.bounds.size.height, self.scale);
-                    UiInput::Click(x, y)
+                    let (local, screen) = event_point(event, self.bounds, self.scale);
+                    UiInput::PointerDown { local, screen }
+                }
+                6 => {
+                    // leftMouseDragged
+                    let (_, screen) = event_point(event, self.bounds, self.scale);
+                    UiInput::PointerMove { screen }
+                }
+                2 => {
+                    // leftMouseUp
+                    let (_, screen) = event_point(event, self.bounds, self.scale);
+                    UiInput::PointerUp { screen }
                 }
                 10 if self.editing => match msg!(event, c"keyCode", u16) {
                     KeyCode::DELETE => UiInput::Backspace,

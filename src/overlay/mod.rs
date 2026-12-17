@@ -125,11 +125,24 @@ impl HudAnchor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HudPlacement {
+    Anchor(HudAnchor),
+    Custom { x_norm: f32, y_norm: f32 },
+}
+
+impl Default for HudPlacement {
+    fn default() -> Self {
+        Self::Anchor(HudAnchor::default())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HudOptions {
     /// Physical pixels, including on Retina displays.
     pub top_offset: u32,
     pub scale: Option<f32>,
     pub anchor: HudAnchor,
+    pub placement: Option<HudPlacement>,
 }
 
 impl Default for HudOptions {
@@ -138,6 +151,7 @@ impl Default for HudOptions {
             top_offset: DEFAULT_TOP_OFFSET,
             scale: None,
             anchor: HudAnchor::default(),
+            placement: None,
         }
     }
 }

@@ -140,6 +140,7 @@ impl Cli {
             top_offset: self.hud_top_offset,
             scale: self.hud_scale,
             anchor: self.hud_anchor,
+            ..Default::default()
         }
     }
 
