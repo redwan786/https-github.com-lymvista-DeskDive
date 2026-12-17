@@ -17,7 +17,10 @@ use windows_sys::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus,
+                VK_LBUTTON,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -42,6 +45,25 @@ fn backend(error: io::Error) -> OverlayError {
 struct Pending {
     inputs: Vec<UiInput>,
     high_surrogate: Option<u16>,
+    dragging: bool,
+    last_drag_root: Option<(i32, i32)>,
+}
+
+fn cursor_point() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}
+
+fn left_button_held() -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } as u16 & 0x8000) != 0
+}
+
+fn push_drag_move(inputs: &mut Vec<UiInput>, root: (i32, i32)) {
+    if let Some(UiInput::DragMove { root: prev }) = inputs.last_mut() {
+        *prev = root;
+    } else {
+        inputs.push(UiInput::DragMove { root });
+    }
 }
 
 impl Pending {
@@ -77,9 +99,59 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return HTTRANSPARENT as LRESULT;
         }
         WM_LBUTTONDOWN if !is_own_input() => {
-            let x = i32::from(lp as i16);
-            let y = i32::from((lp >> 16) as i16);
-            PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Click(x, y)));
+            let local = (i32::from(lp as i16), i32::from((lp >> 16) as i16));
+            let started = PENDING.with_borrow_mut(|state| {
+                state.inputs.push(UiInput::Click(local.0, local.1));
+                if let Some(root) = cursor_point() {
+                    state.dragging = true;
+                    state.last_drag_root = Some(root);
+                    state.inputs.push(UiInput::DragStart { local, root });
+                    true
+                } else {
+                    false
+                }
+            });
+            if started {
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
+        }
+        WM_MOUSEMOVE if !is_own_input() => {
+            PENDING.with_borrow_mut(|state| {
+                if state.dragging
+                    && left_button_held()
+                    && let Some(root) = cursor_point()
+                {
+                    state.last_drag_root = Some(root);
+                    push_drag_move(&mut state.inputs, root);
+                }
+            });
+        }
+        WM_LBUTTONUP if !is_own_input() => {
+            let was_dragging = PENDING.with_borrow_mut(|state| {
+                let active = std::mem::take(&mut state.dragging);
+                if active && let Some(root) = cursor_point().or(state.last_drag_root.take()) {
+                    state.inputs.push(UiInput::DragEnd { root });
+                }
+                state.last_drag_root = None;
+                active
+            });
+            if was_dragging && unsafe { GetCapture() } == hwnd {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+        }
+        WM_CAPTURECHANGED => {
+            PENDING.with_borrow_mut(|state| {
+                if std::mem::take(&mut state.dragging)
+                    && let Some(root) = cursor_point().or(state.last_drag_root.take())
+                {
+                    state.inputs.push(UiInput::DragEnd { root });
+                }
+                state.last_drag_root = None;
+            });
         }
         WM_CHAR if unsafe { GetFocus() } == hwnd => {
             PENDING.with_borrow_mut(|state| state.character(wp as u16));
@@ -170,6 +242,7 @@ impl Drop for Layer {
 pub(super) struct Windows {
     canvas: Layer,
     pill: Layer,
+    pill_size: Option<(u32, u32)>,
     excluded: bool,
     visible: bool,
     target: Option<HWND>,
@@ -203,6 +276,7 @@ impl Windows {
         Ok(Self {
             canvas,
             pill,
+            pill_size: None,
             excluded,
             visible: false,
             target: None,
@@ -243,12 +317,32 @@ impl Surfaces for Windows {
         true
     }
     fn pointer_position(&self) -> Result<Option<(i32, i32)>, OverlayError> {
-        let mut p = POINT::default();
-        Ok((unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y)))
+        Ok(cursor_point())
     }
 
     fn pill_dock(&self) -> Result<Rect, OverlayError> {
         gdi::primary().map_err(backend)
+    }
+
+    fn move_pill(&mut self, pill_bounds: Rect) -> Result<bool, OverlayError> {
+        if self.pill_size != Some((pill_bounds.width, pill_bounds.height)) {
+            return Ok(false);
+        }
+        let ok = unsafe {
+            SetWindowPos(
+                self.pill.0,
+                null_mut(),
+                pill_bounds.x,
+                pill_bounds.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if ok == 0 {
+            return Err(backend(io::Error::last_os_error()));
+        }
+        Ok(true)
     }
 
     fn draw(
@@ -261,7 +355,9 @@ impl Surfaces for Windows {
         if let Some(image) = canvas {
             self.canvas.draw(image, workspace)?;
         }
-        self.pill.draw(pill, pill_bounds)
+        self.pill.draw(pill, pill_bounds)?;
+        self.pill_size = Some((pill_bounds.width, pill_bounds.height));
+        Ok(())
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
@@ -275,6 +371,15 @@ impl Surfaces for Windows {
         }
         self.visible = visible;
         if !visible {
+            PENDING.with_borrow_mut(|state| {
+                state.dragging = false;
+                state.last_drag_root = None;
+            });
+            if unsafe { GetCapture() } == self.pill.0 {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
             // Without native exclusion, wait for the compositor before the
             // caller acquires the desktop DC for capture.
             let result = unsafe { DwmFlush() };
@@ -326,7 +431,35 @@ impl Surfaces for Windows {
                 DispatchMessageW(&msg);
             }
         }
-        let mut inputs = PENDING.with_borrow_mut(|state| std::mem::take(&mut state.inputs));
+        // A WS_EX_NOACTIVATE background window cannot capture pointer events
+        // outside its bounds via SetCapture alone; poll global button state so
+        // fast drags and releases outside the Pill still complete cleanly.
+        let mut release_capture = false;
+        let mut inputs = PENDING.with_borrow_mut(|state| {
+            if state.dragging {
+                if left_button_held() {
+                    if let Some(root) = cursor_point()
+                        && state.last_drag_root != Some(root)
+                    {
+                        state.last_drag_root = Some(root);
+                        push_drag_move(&mut state.inputs, root);
+                    }
+                } else {
+                    state.dragging = false;
+                    release_capture = true;
+                    if let Some(root) = cursor_point().or(state.last_drag_root.take()) {
+                        state.inputs.push(UiInput::DragEnd { root });
+                    }
+                    state.last_drag_root = None;
+                }
+            }
+            std::mem::take(&mut state.inputs)
+        });
+        if release_capture && unsafe { GetCapture() } == self.pill.0 {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
         if self.visible && self.target.is_some() && unsafe { GetFocus() } != self.pill.0 {
             self.set_editing(false)?;
             inputs.push(UiInput::FocusLost);

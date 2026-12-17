@@ -17,7 +17,7 @@ mod win32;
 mod x11;
 
 pub use fake::{FakeOverlay, NoopOverlay};
-pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
+pub use layout::{DEFAULT_TOP_OFFSET, PillAnchor, PillLayout};
 #[cfg(target_os = "macos")]
 pub use macos::run_with_appkit;
 pub use native::NativeOverlay;
@@ -37,7 +37,7 @@ pub fn platform_overlay_with_top_offset(
 ) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
     platform_overlay_with_options(HudOptions {
         top_offset,
-        scale: None,
+        ..Default::default()
     })
 }
 
@@ -105,6 +105,7 @@ pub struct HudOptions {
     /// Physical pixels, including on Retina displays.
     pub top_offset: u32,
     pub scale: Option<f32>,
+    pub anchor: PillAnchor,
 }
 
 impl Default for HudOptions {
@@ -112,6 +113,7 @@ impl Default for HudOptions {
         Self {
             top_offset: DEFAULT_TOP_OFFSET,
             scale: None,
+            anchor: PillAnchor::TopCenter,
         }
     }
 }

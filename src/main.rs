@@ -48,6 +48,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "FACTOR", value_parser = hud_scale)]
     hud_scale: Option<f32>,
 
+    /// Initial screen anchor for the HUD pill (top-left, top-center, top-right,
+    /// bottom-left, bottom-center, bottom-right). Drag the pill on screen to
+    /// reposition it interactively.
+    #[arg(long, global = true, value_name = "ANCHOR", default_value_t = overlay::PillAnchor::TopCenter)]
+    hud_anchor: overlay::PillAnchor,
+
     /// Display server to use. Normally detected automatically.
     #[cfg(target_os = "linux")]
     #[arg(long, global = true, value_name = "wayland|x11")]
@@ -135,6 +141,7 @@ impl Cli {
         overlay::HudOptions {
             top_offset: self.hud_top_offset,
             scale: self.hud_scale,
+            anchor: self.hud_anchor,
         }
     }
 
@@ -496,6 +503,12 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
             command.extend([
                 PathBuf::from("--hud-scale"),
                 PathBuf::from(scale.to_string()),
+            ]);
+        }
+        if cli.hud_anchor != overlay::PillAnchor::TopCenter {
+            command.extend([
+                PathBuf::from("--hud-anchor"),
+                PathBuf::from(cli.hud_anchor.id()),
             ]);
         }
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{

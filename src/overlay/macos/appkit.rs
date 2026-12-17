@@ -4,7 +4,7 @@ use crate::desktop::macos::{
     HUD, Hud, capture_capabilities,
     objc::{Id, class, msg, sel_registerName},
 };
-use crate::overlay::layout::appkit_geometry;
+use crate::overlay::layout::{SafeInsets, appkit_geometry};
 use core_graphics::{
     display::{
         CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGPoint,
@@ -53,7 +53,6 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
-#[allow(dead_code)]
 struct NSEdgeInsets {
     top: f64,
     left: f64,
@@ -72,14 +71,14 @@ unsafe fn screen_property<T>(screen: Id, selector: Id) -> T {
     }
 }
 
-pub(super) fn pill_top_inset(display_id: u32) -> u32 {
+pub(super) fn pill_safe_insets(display_id: u32) -> SafeInsets {
     unsafe {
         // mainScreen follows keyboard focus, which may be on a different display.
         let list = msg!(class(c"NSScreen"), c"screens", Id);
         let key = msg!(class(c"NSString"), c"stringWithUTF8String:", Id,
             *const c_char => c"NSScreenNumber".as_ptr());
         if list.is_null() || key.is_null() {
-            return 0;
+            return SafeInsets::default();
         }
         for i in 0..msg!(list, c"count", usize) {
             let screen = msg!(list, c"objectAtIndex:", Id, usize => i);
@@ -98,20 +97,49 @@ pub(super) fn pill_top_inset(display_id: u32) -> u32 {
             let visible: CGRect =
                 screen_property(screen, sel_registerName(c"visibleFrame".as_ptr()));
             let insets = sel_registerName(c"safeAreaInsets".as_ptr());
-            let safe_top = if msg!(screen, c"respondsToSelector:", ObjcBool, Id => insets) != NO {
-                screen_property::<NSEdgeInsets>(screen, insets).top
+            let safe = if msg!(screen, c"respondsToSelector:", ObjcBool, Id => insets) != NO {
+                let s = screen_property::<NSEdgeInsets>(screen, insets);
+                (s.top, s.left, s.bottom, s.right)
             } else {
-                0.
+                (0., 0., 0., 0.)
             };
-            return appkit_geometry::top_inset(
-                (frame.origin.y, frame.size.height),
-                (visible.origin.y, visible.size.height),
-                safe_top,
+            return appkit_geometry::safe_insets(
+                (
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                ),
+                (
+                    visible.origin.x,
+                    visible.origin.y,
+                    visible.size.width,
+                    visible.size.height,
+                ),
+                safe,
                 msg!(screen, c"backingScaleFactor", f64),
             );
         }
     }
-    0
+    SafeInsets::default()
+}
+
+fn pointer_pixels() -> Option<(i32, i32)> {
+    let p = unsafe { msg!(class(c"NSEvent"), c"mouseLocation", CGPoint) };
+    let screens = screens().ok()?;
+    let primary = screens
+        .iter()
+        .find(|s| s.info().primary)
+        .unwrap_or(&screens[0]);
+    let quartz = CGPoint::new(
+        p.x,
+        appkit_geometry::flip_y(primary.points.size.height, p.y, 0.0),
+    );
+    let s = screens
+        .iter()
+        .find(|s| s.points.contains(&quartz))
+        .unwrap_or(primary);
+    Some(s.to_pixels(quartz))
 }
 
 static REDRAW: AtomicBool = AtomicBool::new(false);
@@ -148,6 +176,16 @@ impl Application {
                 msg!(self.0, c"sendEvent:", (), Id => e);
             }
             if let Some(w) = windows {
+                if e.is_null()
+                    && w.dragging
+                    && (msg!(class(c"NSEvent"), c"pressedMouseButtons", usize) & 1) == 0
+                {
+                    w.dragging = false;
+                    if let Some(root) = pointer_pixels().or(w.last_drag_root.take()) {
+                        w.events.push(UiInput::DragEnd { root });
+                    }
+                    w.last_drag_root = None;
+                }
                 if w.visible && w.editing && msg!(w.pill.0, c"isKeyWindow", ObjcBool) == NO {
                     w.editing = false;
                     w.events.push(UiInput::FocusLost);
@@ -298,10 +336,13 @@ pub(super) struct Windows {
     canvas: Panel,
     pill: Panel,
     bounds: CGRect,
+    pill_size: Option<(u32, u32)>,
     scale: f64,
     visible: bool,
     pub(super) excluded: bool,
     editing: bool,
+    dragging: bool,
+    last_drag_root: Option<(i32, i32)>,
     pub(super) events: Vec<UiInput>,
 }
 
@@ -311,10 +352,13 @@ impl Windows {
             canvas: Panel::new(true)?,
             pill: Panel::new(false)?,
             bounds: CGRect::default(),
+            pill_size: None,
             scale: 1.,
             visible: false,
             excluded: capture_capabilities().1,
             editing: false,
+            dragging: false,
+            last_drag_root: None,
             events: vec![],
         })
     }
@@ -327,11 +371,18 @@ impl Windows {
         b: Rect,
     ) -> Result<(), OverlayError> {
         let screens = screens().map_err(|e| OverlayError::Backend(e.to_string()))?;
+        let primary_height = screens
+            .iter()
+            .find(|s| s.info().primary)
+            .unwrap_or(&screens[0])
+            .points
+            .size
+            .height;
         // Quartz starts at the top left, AppKit at the bottom left of screen 0.
         let flip = |r: CGRect| {
             rect(
                 r.origin.x,
-                appkit_geometry::flip_y(screens[0].points.size.height, r.origin.y, r.size.height),
+                appkit_geometry::flip_y(primary_height, r.origin.y, r.size.height),
                 r.size.width,
                 r.size.height,
             )
@@ -379,6 +430,7 @@ impl Windows {
         let width_points = f64::from(b.width) / s.scale;
         let height_points = f64::from(b.height) / s.scale;
         self.bounds = CGRect::new(&s.to_point(x, y), &CGSize::new(width_points, height_points));
+        self.pill_size = Some((b.width, b.height));
         let frame = flip(self.bounds);
         let view = image_view(pill, Rect { x: 0, y: 0, ..b }, frame)?;
         self.pill.place(frame, view);
@@ -386,6 +438,54 @@ impl Windows {
             self.publish();
         }
         Ok(())
+    }
+
+    pub(super) fn move_pill(&mut self, b: Rect) -> Result<bool, OverlayError> {
+        if self.pill_size != Some((b.width, b.height)) {
+            return Ok(false);
+        }
+        let screens = screens().map_err(|e| OverlayError::Backend(e.to_string()))?;
+        let primary_height = screens
+            .iter()
+            .find(|s| s.info().primary)
+            .unwrap_or(&screens[0])
+            .points
+            .size
+            .height;
+        let s = screens
+            .iter()
+            .find(|s| s.pixels.contains(b.x, b.y))
+            .unwrap_or(&screens[0]);
+        if (self.scale - s.scale).abs() > f64::EPSILON {
+            return Ok(false);
+        }
+        let x = b.x.clamp(
+            s.pixels.x,
+            s.pixels.x + s.pixels.width.saturating_sub(b.width) as i32,
+        );
+        let y = b.y.clamp(
+            s.pixels.y,
+            s.pixels.y + s.pixels.height.saturating_sub(b.height) as i32,
+        );
+        self.scale = s.scale;
+        let width_points = f64::from(b.width) / s.scale;
+        let height_points = f64::from(b.height) / s.scale;
+        self.bounds = CGRect::new(&s.to_point(x, y), &CGSize::new(width_points, height_points));
+        let origin = CGPoint::new(
+            self.bounds.origin.x,
+            appkit_geometry::flip_y(
+                primary_height,
+                self.bounds.origin.y,
+                self.bounds.size.height,
+            ),
+        );
+        unsafe {
+            msg!(self.pill.0, c"setFrameOrigin:", (), CGPoint => origin);
+        }
+        if self.visible {
+            self.publish();
+        }
+        Ok(true)
     }
 
     fn publish(&self) {
@@ -414,6 +514,8 @@ impl Windows {
                     msg!(self.pill.0, c"makeKeyWindow", ());
                 }
             } else {
+                self.dragging = false;
+                self.last_drag_root = None;
                 msg!(self.pill.0, c"orderOut:", (), Id => null_mut());
                 msg!(self.canvas.0, c"orderOut:", (), Id => null_mut());
                 HUD.lock().unwrap().publish(None);
@@ -442,18 +544,53 @@ impl Windows {
 
     fn handle(&mut self, event: Id) -> bool {
         unsafe {
-            if !self.visible || msg!(event, c"window", Id) != self.pill.0 {
+            if !self.visible {
+                self.dragging = false;
+                self.last_drag_root = None;
                 return false;
             }
-            let input = match msg!(event, c"type", usize) {
+            let kind = msg!(event, c"type", usize);
+            let on_pill = msg!(event, c"window", Id) == self.pill.0;
+            if !on_pill && !(self.dragging && matches!(kind, 2 | 6)) {
+                return false;
+            }
+            let input = match kind {
                 1 => {
                     // leftMouseDown
                     let p = msg!(event, c"locationInWindow", CGPoint);
-                    let (x, y) =
+                    let local =
                         appkit_geometry::local_pixel(p.x, p.y, self.bounds.size.height, self.scale);
-                    UiInput::Click(x, y)
+                    self.events.push(UiInput::Click(local.0, local.1));
+                    if let Some(root) = pointer_pixels() {
+                        self.dragging = true;
+                        self.last_drag_root = Some(root);
+                        self.events.push(UiInput::DragStart { local, root });
+                    }
+                    return true;
                 }
-                10 if self.editing => match msg!(event, c"keyCode", u16) {
+                6 if self.dragging => {
+                    // leftMouseDragged
+                    if let Some(root) = pointer_pixels() {
+                        self.last_drag_root = Some(root);
+                        if let Some(UiInput::DragMove { root: prev }) = self.events.last_mut() {
+                            *prev = root;
+                        } else {
+                            self.events.push(UiInput::DragMove { root });
+                        }
+                    }
+                    return true;
+                }
+                2 if self.dragging => {
+                    // leftMouseUp
+                    self.dragging = false;
+                    let root = pointer_pixels().or(self.last_drag_root.take());
+                    self.last_drag_root = None;
+                    if let Some(root) = root {
+                        self.events.push(UiInput::DragEnd { root });
+                    }
+                    return true;
+                }
+                10 if on_pill && self.editing => match msg!(event, c"keyCode", u16) {
                     KeyCode::DELETE => UiInput::Backspace,
                     KeyCode::ESCAPE => UiInput::Escape,
                     KeyCode::RETURN | KeyCode::ANSI_KEYPAD_ENTER => UiInput::Enter,

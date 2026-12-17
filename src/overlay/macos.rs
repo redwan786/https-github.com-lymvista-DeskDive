@@ -1,5 +1,6 @@
 //! AppKit objects stay on the process main thread. Only owned pixels, input
 //! events and acknowledgements cross the native overlay worker boundary.
+use super::layout::SafeInsets;
 use super::native::{Surfaces, UiInput};
 use super::*;
 use crate::desktop::{CoordinateMapper, macos::screens};
@@ -125,11 +126,19 @@ impl Surfaces for Panels {
     }
 
     fn pill_top_inset(&self) -> Result<u32, OverlayError> {
+        Ok(self.pill_safe_insets()?.top)
+    }
+
+    fn pill_safe_insets(&self) -> Result<SafeInsets, OverlayError> {
         let display_id = dock_screen()?
             .id
             .parse::<u32>()
             .map_err(|e| OverlayError::Backend(e.to_string()))?;
-        self.call(move |_| Ok(appkit::pill_top_inset(display_id)))
+        self.call(move |_| Ok(appkit::pill_safe_insets(display_id)))
+    }
+
+    fn move_pill(&mut self, pill_bounds: Rect) -> Result<bool, OverlayError> {
+        self.call(move |windows| windows.move_pill(pill_bounds))
     }
 
     fn draw(

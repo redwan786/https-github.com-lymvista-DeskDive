@@ -41,6 +41,9 @@ struct TestSurfaces {
     damage: Vec<Rect>,
     dock: Option<Rect>,
     pill_top_inset: u32,
+    safe_insets: Option<SafeInsets>,
+    move_fast: bool,
+    move_calls: usize,
     canvas: Option<Pixmap>,
     pill_bounds: Option<Rect>,
 }
@@ -85,6 +88,20 @@ impl Surfaces for TestSurfaces {
     }
     fn pill_top_inset(&self) -> ResultOf<u32> {
         Ok(self.pill_top_inset)
+    }
+    fn pill_safe_insets(&self) -> ResultOf<SafeInsets> {
+        Ok(self.safe_insets.unwrap_or(SafeInsets {
+            top: self.pill_top_inset,
+            ..Default::default()
+        }))
+    }
+    fn move_pill(&mut self, pill_bounds: Rect) -> ResultOf<bool> {
+        if !self.move_fast {
+            return Ok(false);
+        }
+        self.move_calls += 1;
+        self.pill_bounds = Some(pill_bounds);
+        Ok(true)
     }
     fn draw(&mut self, canvas: Option<&Pixmap>, pill: &Pixmap, _: Rect, b: Rect) -> ResultOf<()> {
         assert_eq!((pill.width(), pill.height()), (b.width, b.height));
@@ -1705,5 +1722,353 @@ fn stationary_stop_click_after_dpi_redock_but_before_marker_still_stops() {
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
         OverlayEvent::StopClicked
+    );
+}
+
+#[test]
+fn dragging_pill_moves_in_place_snaps_on_release_and_persists_across_states() {
+    let host = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mut hud = Hud::with_options(
+        TestSurfaces {
+            dock: Some(host),
+            safe_insets: Some(SafeInsets {
+                top: 40,
+                left: 0,
+                bottom: 60,
+                right: 0,
+            }),
+            move_fast: true,
+            ..Default::default()
+        },
+        Events::default(),
+        HudOptions::default(),
+        Shared::default(),
+    );
+    hud.present(scene(PillState::Ready), true).unwrap();
+    let initial = hud.layout.as_ref().unwrap().bounds;
+    let status = hud.layout.as_ref().unwrap().status;
+    let local = (
+        status.x + status.width as i32 / 2,
+        status.y + status.height as i32 / 2,
+    );
+    let start_root = (initial.x + local.0, initial.y + local.1);
+    let uploads_before = hud.windows.uploads;
+
+    // Movement below threshold does not move the Pill.
+    hud.windows.inputs = vec![
+        UiInput::DragStart {
+            local,
+            root: start_root,
+        },
+        UiInput::DragMove {
+            root: (start_root.0 + 2, start_root.1 + 1),
+        },
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.pill_bounds, Some(initial));
+    assert_eq!(hud.windows.move_calls, 0);
+
+    // Drag to near the bottom-right corner and release: snaps to BottomRight.
+    let target_root = (start_root.0 + 700, start_root.1 + 920);
+    hud.windows.inputs = vec![
+        UiInput::DragMove {
+            root: (start_root.0 + 300, start_root.1 + 400),
+        },
+        UiInput::DragMove { root: target_root },
+        UiInput::DragEnd { root: target_root },
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.uploads, uploads_before);
+    assert!(hud.windows.move_calls >= 1);
+    assert_eq!(
+        hud.placement,
+        PillPlacement::Anchored(PillAnchor::BottomRight)
+    );
+
+    let snapped = hud.windows.pill_bounds.unwrap();
+    assert_eq!(snapped.x + snapped.width as i32, 1920 - 18);
+    assert_eq!(snapped.y + snapped.height as i32, 1080 - 60 - 18);
+
+    // State changes keep the Pill pinned to BottomRight across different widths.
+    for state in [PillState::Paused, PillState::Terminated, PillState::Ready] {
+        hud.present(scene(state), true).unwrap();
+        let b = hud.windows.pill_bounds.unwrap();
+        assert_eq!(b.x + b.width as i32, 1920 - 18);
+        assert_eq!(b.y + b.height as i32, 1080 - 60 - 18);
+    }
+}
+
+#[test]
+fn dragging_on_interactive_controls_never_moves_pill_and_keeps_stop_immediate() {
+    let host = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mut hud = Hud::with_options(
+        TestSurfaces {
+            dock: Some(host),
+            move_fast: true,
+            ..Default::default()
+        },
+        Events::default(),
+        HudOptions::default(),
+        Shared::default(),
+    );
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Running), true).unwrap();
+    let initial = hud.layout.as_ref().unwrap().bounds;
+    let stop = hud.layout.as_ref().unwrap().stop.unwrap();
+    let local = (
+        stop.x + stop.width as i32 / 2,
+        stop.y + stop.height as i32 / 2,
+    );
+    let start_root = (initial.x + local.0, initial.y + local.1);
+
+    hud.windows.inputs = vec![
+        #[cfg(not(target_os = "linux"))]
+        UiInput::Click(local.0, local.1),
+        #[cfg(target_os = "linux")]
+        UiInput::RootClick {
+            local,
+            root: start_root,
+            time: 100,
+            predates: false,
+        },
+        UiInput::DragStart {
+            local,
+            root: start_root,
+        },
+        UiInput::DragMove {
+            root: (start_root.0 + 400, start_root.1 + 400),
+        },
+        UiInput::DragEnd {
+            root: (start_root.0 + 400, start_root.1 + 400),
+        },
+    ];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert_eq!(hud.windows.pill_bounds, Some(initial));
+    assert_eq!(hud.windows.move_calls, 0);
+}
+
+#[test]
+fn hiding_for_capture_cancels_in_progress_drag_and_restores_committed_placement() {
+    let host = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mut hud = Hud::with_options(
+        TestSurfaces {
+            dock: Some(host),
+            move_fast: true,
+            ..Default::default()
+        },
+        Events::default(),
+        HudOptions::default(),
+        Shared::default(),
+    );
+    hud.present(scene(PillState::Ready), true).unwrap();
+    let initial = hud.layout.as_ref().unwrap().bounds;
+    let status = hud.layout.as_ref().unwrap().status;
+    let local = (
+        status.x + status.width as i32 / 2,
+        status.y + status.height as i32 / 2,
+    );
+    let start_root = (initial.x + local.0, initial.y + local.1);
+
+    hud.windows.inputs = vec![
+        UiInput::DragStart {
+            local,
+            root: start_root,
+        },
+        UiInput::DragMove {
+            root: (start_root.0 + 200, start_root.1 + 200),
+        },
+    ];
+    hud.poll().unwrap();
+    assert!(matches!(hud.placement, PillPlacement::Dragging { .. }));
+
+    hud.request(Command::Hide).unwrap();
+    assert!(hud.drag.is_none());
+    assert_eq!(
+        hud.placement,
+        PillPlacement::Anchored(PillAnchor::TopCenter)
+    );
+    hud.request(Command::Restore).unwrap();
+    // Restore immediately paints the Pill back at the committed placement without needing present().
+    assert_eq!(hud.windows.pill_bounds, Some(initial));
+}
+
+#[test]
+fn lost_drag_end_never_blocks_emergency_stop_or_subsequent_controls() {
+    let host = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mut hud = Hud::with_options(
+        TestSurfaces {
+            dock: Some(host),
+            move_fast: true,
+            ..Default::default()
+        },
+        Events::default(),
+        HudOptions::default(),
+        Shared::default(),
+    );
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Running), true).unwrap();
+    let initial = hud.layout.as_ref().unwrap().bounds;
+    let status = hud.layout.as_ref().unwrap().status;
+    let local = (
+        status.x + status.width as i32 / 2,
+        status.y + status.height as i32 / 2,
+    );
+    let start_root = (initial.x + local.0, initial.y + local.1);
+
+    // Drag moves the Pill, then DragEnd is lost.
+    hud.windows.inputs = vec![
+        UiInput::DragStart {
+            local,
+            root: start_root,
+        },
+        UiInput::DragMove {
+            root: (start_root.0 + 300, start_root.1 + 300),
+        },
+    ];
+    hud.poll().unwrap();
+    assert!(hud.drag.as_ref().is_some_and(|d| d.active));
+
+    // Clicking Stop on the moved Pill must still fire immediately and clear the stale drag.
+    let moved = hud.layout.as_ref().unwrap().bounds;
+    let stop = hud.layout.as_ref().unwrap().stop.unwrap();
+    let slocal = (
+        stop.x + stop.width as i32 / 2,
+        stop.y + stop.height as i32 / 2,
+    );
+    hud.windows.inputs = vec![
+        #[cfg(not(target_os = "linux"))]
+        UiInput::Click(slocal.0, slocal.1),
+        #[cfg(target_os = "linux")]
+        UiInput::RootClick {
+            local: slocal,
+            root: (moved.x + slocal.0, moved.y + slocal.1),
+            time: 200,
+            predates: false,
+        },
+    ];
+    hud.poll().unwrap();
+    assert!(hud.drag.is_none());
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    let _ = moved;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_flick_in_single_poll_batch_commits_drag_and_rearms_confirm() {
+    let host = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mut hud = Hud::with_options(
+        TestSurfaces {
+            dock: Some(host),
+            move_fast: true,
+            #[cfg(target_os = "linux")]
+            server_time: Some(100),
+            ..Default::default()
+        },
+        Events::default(),
+        HudOptions::default(),
+        Shared::default(),
+    );
+    let mut events = hud.events.stream();
+    let review = PillState::Reviewing(ReviewPrompt {
+        review_id: 9,
+        summary: "Reset canvas".into(),
+        deadline: Instant::now() + Duration::from_secs(10),
+    });
+    hud.present(scene(review), true).unwrap();
+    tokio::time::advance(LAYOUT_SETTLE).await;
+
+    let initial = hud.layout.as_ref().unwrap().bounds;
+    let status = hud.layout.as_ref().unwrap().status;
+    let local = (
+        status.x + status.width as i32 / 2,
+        status.y + status.height as i32 / 2,
+    );
+    let start_root = (initial.x + local.0, initial.y + local.1);
+    let end_root = (start_root.0 - 500, start_root.1);
+
+    // Entire flick arrives in one poll batch.
+    #[cfg(target_os = "linux")]
+    {
+        hud.windows.server_time = Some(200);
+    }
+    hud.windows.inputs = vec![
+        UiInput::DragStart {
+            local,
+            root: start_root,
+        },
+        UiInput::DragMove { root: end_root },
+        UiInput::DragEnd { root: end_root },
+    ];
+    hud.poll().unwrap();
+    assert_ne!(hud.windows.pill_bounds, Some(initial));
+
+    // Confirm must wait for LAYOUT_SETTLE after the Pill moved.
+    let confirm = hud.layout.as_ref().unwrap().confirm.unwrap();
+    let clocal = (
+        confirm.x + confirm.width as i32 / 2,
+        confirm.y + confirm.height as i32 / 2,
+    );
+    let _cbounds = hud.layout.as_ref().unwrap().bounds;
+    hud.windows.inputs = vec![
+        #[cfg(not(target_os = "linux"))]
+        UiInput::Click(clocal.0, clocal.1),
+        #[cfg(target_os = "linux")]
+        UiInput::RootClick {
+            local: clocal,
+            root: (_cbounds.x + clocal.0, _cbounds.y + clocal.1),
+            time: 300,
+            predates: false,
+        },
+    ];
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    hud.windows.inputs = vec![
+        #[cfg(not(target_os = "linux"))]
+        UiInput::Click(clocal.0, clocal.1),
+        #[cfg(target_os = "linux")]
+        UiInput::RootClick {
+            local: clocal,
+            root: (_cbounds.x + clocal.0, _cbounds.y + clocal.1),
+            time: 500,
+            predates: false,
+        },
+    ];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ConfirmClicked(9)
     );
 }

@@ -7,7 +7,14 @@ fn help_describes_all_four_commands_and_their_options() {
     for (args, options) in [
         (
             vec!["--help"],
-            vec!["run", "doctor", "bench", "mcp", "--hud-top-offset"],
+            vec![
+                "run",
+                "doctor",
+                "bench",
+                "mcp",
+                "--hud-top-offset",
+                "--hud-anchor",
+            ],
         ),
         (
             vec!["run", "--help"],
@@ -1614,4 +1621,39 @@ fn printed_hud_options_preserve_session_and_config_without_a_display() {
             "1.25"
         ])
     );
+}
+
+#[test]
+fn printed_mcp_config_keeps_non_default_hud_anchor_and_rejects_invalid() {
+    for anchor in [
+        "top-left",
+        "top-center",
+        "top-right",
+        "bottom-left",
+        "bottom-center",
+        "bottom-right",
+    ] {
+        let output = Command::new(BIN)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .args(["mcp", "--print-config", "--hud-anchor", anchor])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{anchor}");
+        let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let command: Vec<String> =
+            serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone())
+                .unwrap();
+        if anchor == "top-center" {
+            assert_eq!(command[1..], ["mcp"]);
+        } else {
+            assert_eq!(command[1..], ["mcp", "--hud-anchor", anchor]);
+        }
+    }
+    let bad = Command::new(BIN)
+        .env_remove("DISPLAY")
+        .args(["mcp", "--print-config", "--hud-anchor", "middle"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
 }

@@ -59,6 +59,7 @@ pub(super) struct Windows {
     can_reconstruct: bool,
     target: Option<GetInputFocusReply>,
     registration: Option<HudRegistration>,
+    dragging: bool,
 }
 
 struct Layer {
@@ -366,7 +367,11 @@ impl Windows {
         .check()?;
         let pill = make(
             PILL_ATOM,
-            EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::FOCUS_CHANGE,
+            EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::BUTTON1_MOTION
+                | EventMask::KEY_PRESS
+                | EventMask::FOCUS_CHANGE,
         )?;
         conn.change_window_attributes(
             root,
@@ -404,6 +409,7 @@ impl Windows {
             can_reconstruct,
             target: None,
             registration: None,
+            dragging: false,
         })
     }
 
@@ -577,11 +583,31 @@ impl Windows {
                     self.ensure_above(e.window)?;
                 }
                 Event::ButtonPress(e) if e.event == self.pill.window && e.detail == 1 => {
+                    let local = (e.event_x.into(), e.event_y.into());
+                    let root = (e.root_x.into(), e.root_y.into());
                     inputs.push(UiInput::RootClick {
-                        local: (e.event_x.into(), e.event_y.into()),
-                        root: (e.root_x.into(), e.root_y.into()),
+                        local,
+                        root,
                         time: e.time,
                         predates: pre_marker,
+                    });
+                    self.dragging = true;
+                    inputs.push(UiInput::DragStart { local, root });
+                }
+                Event::MotionNotify(e)
+                    if e.event == self.pill.window && e.state.contains(KeyButMask::BUTTON1) =>
+                {
+                    let root = (e.root_x.into(), e.root_y.into());
+                    if let Some(UiInput::DragMove { root: prev }) = inputs.last_mut() {
+                        *prev = root;
+                    } else {
+                        inputs.push(UiInput::DragMove { root });
+                    }
+                }
+                Event::ButtonRelease(e) if e.event == self.pill.window && e.detail == 1 => {
+                    self.dragging = false;
+                    inputs.push(UiInput::DragEnd {
+                        root: (e.root_x.into(), e.root_y.into()),
                     });
                 }
                 Event::KeyPress(e) if e.event == self.pill.window && self.target.is_some() => {
@@ -627,6 +653,17 @@ impl Windows {
             }
         }
         frame.finish()?;
+        // Recover if another client or WM stole the passive grab so ButtonRelease never arrived.
+        if self.dragging
+            && let Ok(cookie) = self.conn.query_pointer(self.root)
+            && let Ok(reply) = cookie.reply()
+            && !reply.mask.contains(KeyButMask::BUTTON1)
+        {
+            self.dragging = false;
+            inputs.push(UiInput::DragEnd {
+                root: (reply.root_x.into(), reply.root_y.into()),
+            });
+        }
         if check_cm {
             if let Some(next) = &mut self.check_cm_at {
                 *next = Instant::now() + Duration::from_secs(1);
@@ -807,6 +844,28 @@ impl Surfaces for Windows {
         }
         self.workspace()
     }
+    fn move_pill(&mut self, pill_bounds: Rect) -> Result<bool, OverlayError> {
+        let Some(backing) = self.pill.backing.as_mut() else {
+            return Ok(false);
+        };
+        if (backing.bounds.width, backing.bounds.height) != (pill_bounds.width, pill_bounds.height)
+        {
+            return Ok(false);
+        }
+        if (backing.bounds.x, backing.bounds.y) != (pill_bounds.x, pill_bounds.y) {
+            self.conn
+                .configure_window(
+                    self.pill.window,
+                    &ConfigureWindowAux::new().x(pill_bounds.x).y(pill_bounds.y),
+                )
+                .map_err(backend)?
+                .check()
+                .map_err(backend)?;
+            backing.bounds.x = pill_bounds.x;
+            backing.bounds.y = pill_bounds.y;
+        }
+        Ok(true)
+    }
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,
@@ -858,6 +917,9 @@ impl Surfaces for Windows {
         frame.finish().map_err(backend)
     }
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
+        if !visible {
+            self.dragging = false;
+        }
         self.show(visible).map_err(backend)
     }
     fn set_editing(&mut self, editing: bool) -> Result<(), OverlayError> {

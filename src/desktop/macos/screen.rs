@@ -39,7 +39,7 @@ impl Screen {
         )
     }
 
-    pub(super) fn to_pixels(self, p: CGPoint) -> (i32, i32) {
+    pub(crate) fn to_pixels(self, p: CGPoint) -> (i32, i32) {
         (
             self.pixels.x + ((p.x - self.points.origin.x) * self.scale).floor() as i32,
             self.pixels.y + ((p.y - self.points.origin.y) * self.scale).floor() as i32,

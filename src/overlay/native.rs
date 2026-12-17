@@ -13,7 +13,11 @@ use std::{
 use tiny_skia::Pixmap;
 use tokio::sync::{broadcast, oneshot};
 
-use super::{render::Renderer, *};
+use super::{
+    layout::{DRAG_THRESHOLD_PX, DockFrame, PillPlacement, SafeInsets},
+    render::Renderer,
+    *,
+};
 
 #[cfg(test)]
 mod tests;
@@ -92,6 +96,19 @@ pub(super) trait Surfaces {
     fn pill_top_inset(&self) -> ResultOf<u32> {
         Ok(0)
     }
+    /// Extra backing pixels reserved along any display edge (menu bar, notch,
+    /// Dock). Defaults to `pill_top_inset()` along the top edge.
+    fn pill_safe_insets(&self) -> ResultOf<SafeInsets> {
+        Ok(SafeInsets {
+            top: self.pill_top_inset()?,
+            ..Default::default()
+        })
+    }
+    /// Move the Pill surface without re-uploading pixels. Returns `Ok(false)`
+    /// when the backend requires a draw update instead.
+    fn move_pill(&mut self, _pill_bounds: Rect) -> ResultOf<bool> {
+        Ok(false)
+    }
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,
@@ -113,6 +130,16 @@ pub(super) enum UiInput {
         root: (i32, i32),
         time: u32,
         predates: bool,
+    },
+    DragStart {
+        local: (i32, i32),
+        root: (i32, i32),
+    },
+    DragMove {
+        root: (i32, i32),
+    },
+    DragEnd {
+        root: (i32, i32),
     },
     Text(String),
     Backspace,
@@ -217,7 +244,7 @@ impl NativeOverlay {
     pub fn with_top_offset(top_offset: u32) -> ResultOf<Self> {
         Self::with_options(HudOptions {
             top_offset,
-            scale: None,
+            ..Default::default()
         })
     }
 
@@ -382,6 +409,13 @@ struct PriorStop {
     drained: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DragState {
+    anchor_root: (i32, i32),
+    origin: (i32, i32),
+    active: bool,
+}
+
 struct Hud<S> {
     windows: S,
     events: Events,
@@ -416,6 +450,9 @@ struct Hud<S> {
     countdown: Option<String>,
     answered: Option<u64>,
     options: HudOptions,
+    placement: PillPlacement,
+    committed_placement: PillPlacement,
+    drag: Option<DragState>,
 }
 
 impl<S: Surfaces> Hud<S> {
@@ -431,13 +468,14 @@ impl<S: Surfaces> Hud<S> {
             events,
             HudOptions {
                 top_offset,
-                scale: None,
+                ..Default::default()
             },
             Shared::default(),
         )
     }
 
     fn with_options(windows: S, events: Events, options: HudOptions, shared: Shared) -> Self {
+        let initial = PillPlacement::Anchored(options.anchor);
         Self {
             windows,
             events,
@@ -464,6 +502,9 @@ impl<S: Surfaces> Hud<S> {
             countdown: None,
             answered: None,
             options,
+            placement: initial,
+            committed_placement: initial,
+            drag: None,
             shared,
             context: HudContext::default(),
             animation: Animation::default(),
@@ -560,6 +601,15 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn hide(&mut self) -> ResultOf<()> {
+        if let Some(drag) = self.drag.take() {
+            self.placement = self.committed_placement;
+            if drag.active
+                && let Some(scene) = &self.scene
+            {
+                self.layout = Some(self.layout(scene)?);
+                self.deferred = true;
+            }
+        }
         if self.hidden == 0 && self.mapped {
             self.set_focus(false)?;
             self.set_mapped(false)?;
@@ -586,7 +636,12 @@ impl<S: Surfaces> Hud<S> {
     /// Commit only what the user can see. Hidden or failed frames cannot
     /// move the input barrier or grant keyboard focus.
     fn acknowledge_layout(&mut self) -> ResultOf<()> {
-        if self.hidden != 0 || !self.mapped || self.pending_remap || self.deferred {
+        if self.hidden != 0
+            || !self.mapped
+            || self.pending_remap
+            || self.deferred
+            || self.drag.as_ref().is_some_and(|d| d.active)
+        {
             return Ok(());
         }
         let next = self
@@ -671,26 +726,169 @@ impl<S: Surfaces> Hud<S> {
         repaint
     }
 
+    fn effective_top_offset(&self, insets: SafeInsets) -> u32 {
+        self.options.top_offset.saturating_add(insets.top)
+    }
+
     fn layout(&self, scene: &Scene) -> ResultOf<PillLayout> {
         let dock = self.windows.pill_dock()?;
+        let insets = self.windows.pill_safe_insets()?;
         let mut options = self.options;
-        options.top_offset = options
-            .top_offset
-            .saturating_add(self.windows.pill_top_inset()?);
+        options.top_offset = self.effective_top_offset(insets);
         if options.scale.is_none() {
             options.scale = Some(self.windows.pill_scale()?);
         }
         Ok(if self.live {
-            PillLayout::live(scene, dock, options)
+            PillLayout::live_with_placement(scene, dock, options, insets, self.placement)
         } else {
-            PillLayout::with_options(scene, dock, options)
+            PillLayout::with_placement(scene, dock, options, insets, self.placement)
         })
+    }
+
+    fn reposition_pill(&mut self, now: Instant, repaint_canvas: bool) -> ResultOf<()> {
+        let bounds = self.layout.as_ref().unwrap().bounds;
+        if !self.windows.move_pill(bounds)? {
+            let pill = self.pill.as_ref().unwrap();
+            self.windows.draw_update(DrawUpdate {
+                canvas: None,
+                damage: None,
+                workspace: self.workspace,
+                pill_bounds: bounds,
+                pill,
+                pill_dirty: true,
+                pill_damage: None,
+            })?;
+        }
+        if repaint_canvas && self.live && self.transient && self.animation.active() {
+            self.paint(now, false, false, false)?;
+        }
+        Ok(())
+    }
+
+    fn drag_start(&mut self, state: &PillState, local: (i32, i32), root: (i32, i32)) {
+        if self.hidden != 0 || !self.mapped || self.deferred {
+            return;
+        }
+        if let Some(layout) = &self.layout
+            && layout.is_drag_region(state, local.0, local.1)
+        {
+            self.drag = Some(DragState {
+                anchor_root: root,
+                origin: (layout.bounds.x, layout.bounds.y),
+                active: false,
+            });
+        }
+    }
+
+    fn drag_move(&mut self, root: (i32, i32), now: Instant) -> ResultOf<()> {
+        let Some(mut drag) = self.drag else {
+            return Ok(());
+        };
+        let Some((host, w, h, scale, cur_x, cur_y)) = self.layout.as_ref().map(|l| {
+            (
+                l.host,
+                l.bounds.width,
+                l.bounds.height,
+                l.scale,
+                l.bounds.x,
+                l.bounds.y,
+            )
+        }) else {
+            return Ok(());
+        };
+        let dx = root.0.saturating_sub(drag.anchor_root.0);
+        let dy = root.1.saturating_sub(drag.anchor_root.1);
+        if !drag.active && (dx as f32).hypot(dy as f32) < DRAG_THRESHOLD_PX * scale {
+            return Ok(());
+        }
+        drag.active = true;
+        self.drag = Some(drag);
+        let insets = self.windows.pill_safe_insets()?;
+        let frame = DockFrame {
+            host,
+            insets,
+            size: (w, h),
+            top_offset: self.effective_top_offset(insets),
+            scale,
+        };
+        let (x, y) = PillPlacement::Dragging {
+            x: drag.origin.0.saturating_add(dx),
+            y: drag.origin.1.saturating_add(dy),
+        }
+        .resolve(frame);
+        if (x, y) != (cur_x, cur_y) {
+            self.placement = PillPlacement::Dragging { x, y };
+            let layout = self.layout.as_mut().unwrap();
+            layout.bounds.x = x;
+            layout.bounds.y = y;
+            self.reposition_pill(now, false)?;
+        }
+        Ok(())
+    }
+
+    fn commit_origin(&mut self, origin: (i32, i32), now: Instant) -> ResultOf<()> {
+        let Some((host, w, h, scale)) = self
+            .layout
+            .as_ref()
+            .map(|l| (l.host, l.bounds.width, l.bounds.height, l.scale))
+        else {
+            return Ok(());
+        };
+        let insets = self.windows.pill_safe_insets()?;
+        let frame = DockFrame {
+            host,
+            insets,
+            size: (w, h),
+            top_offset: self.effective_top_offset(insets),
+            scale,
+        };
+        let committed = PillPlacement::commit(origin, frame);
+        self.committed_placement = committed;
+        self.placement = committed;
+        let (x, y) = committed.resolve(frame);
+        let layout = self.layout.as_mut().unwrap();
+        layout.bounds.x = x;
+        layout.bounds.y = y;
+        self.reposition_pill(now, true)?;
+        self.acknowledge_layout()
+    }
+
+    fn drag_end(&mut self, root: (i32, i32), now: Instant) -> ResultOf<()> {
+        let Some(mut drag) = self.drag.take() else {
+            return Ok(());
+        };
+        let Some(scale) = self.layout.as_ref().map(|l| l.scale) else {
+            return Ok(());
+        };
+        let dx = root.0.saturating_sub(drag.anchor_root.0);
+        let dy = root.1.saturating_sub(drag.anchor_root.1);
+        if !drag.active && (dx as f32).hypot(dy as f32) >= DRAG_THRESHOLD_PX * scale {
+            drag.active = true;
+        }
+        if !drag.active {
+            return Ok(());
+        }
+        self.commit_origin(
+            (
+                drag.origin.0.saturating_add(dx),
+                drag.origin.1.saturating_add(dy),
+            ),
+            now,
+        )
     }
 
     fn present(&mut self, scene: Scene, authoritative: bool) -> ResultOf<()> {
         let workspace = self.windows.workspace()?;
         let layout = self.layout(&scene)?;
         let transient = self.windows.supports_transient_canvas();
+        if self.drag.as_ref().is_some_and(|d| !d.active)
+            && self
+                .layout
+                .as_ref()
+                .is_none_or(|old| old.bounds != layout.bounds)
+        {
+            self.drag = None;
+        }
 
         let full = workspace != self.workspace
             || transient != self.transient
@@ -825,6 +1023,9 @@ impl<S: Surfaces> Hud<S> {
         Ok(())
     }
 
+    /// Returns `true` when the press triggered an interactive action, recovered
+    /// a stale drag, or belonged to a stale frame (so a paired `DragStart` must
+    /// not arm).
     fn click(
         &mut self,
         state: &PillState,
@@ -832,9 +1033,9 @@ impl<S: Surfaces> Hud<S> {
         root: Option<(i32, i32)>,
         time: Option<u32>,
         queued_before_marker: bool,
-    ) -> ResultOf<()> {
+    ) -> ResultOf<bool> {
         let Some(layout) = &self.layout else {
-            return Ok(());
+            return Ok(true);
         };
         let now = Instant::now();
         let delta_ms = time
@@ -892,12 +1093,28 @@ impl<S: Surfaces> Hud<S> {
                         .is_none_or(|(p, e)| (e.wrapping_sub(p) as i32) >= 0)
             })
         });
-        let current_stop = current
+        let stale_drag_active = self.drag.as_ref().is_some_and(|d| d.active);
+        let current_stop = (current || stale_drag_active)
             && point == local
             && event == Some(OverlayEvent::StopClicked)
             && (!predates || stationary_stop_screen);
+        let live_origin = (layout.bounds.x, layout.bounds.y);
         if old_stop || displayed_stop || current_stop {
-            return self.emit(OverlayEvent::StopClicked);
+            if let Some(drag) = self.drag.take()
+                && drag.active
+            {
+                let _ = self.commit_origin(live_origin, now);
+            }
+            self.emit(OverlayEvent::StopClicked)?;
+            return Ok(true);
+        }
+        if let Some(stale) = self.drag.take()
+            && stale.active
+        {
+            // A fresh press after a lost release commits the visible position
+            // and re-arms settle guards before honoring non-Stop controls.
+            self.commit_origin(live_origin, now)?;
+            return Ok(true);
         }
         if self.hidden != 0
             || predates
@@ -907,15 +1124,16 @@ impl<S: Surfaces> Hud<S> {
             || self.retired
             || !self.mapped
         {
-            return Ok(());
+            return Ok(true);
         }
         if matches!(event, Some(OverlayEvent::ConfirmClicked(_))) && !confirm_settled {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(event) = event {
             self.emit(event)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn poll(&mut self) -> ResultOf<()> {
@@ -936,12 +1154,19 @@ impl<S: Surfaces> Hud<S> {
         // Input coordinates are local to the bitmap visible at collection.
         // Commit any DPI/dock change once, after resolving this whole batch.
         let mut redraw = false;
+        let mut pending_drag_move: Option<(i32, i32)> = None;
+        let mut skip_drag_start = false;
         for input in inputs {
+            if !matches!(input, UiInput::DragMove { .. })
+                && let Some(root) = pending_drag_move.take()
+            {
+                self.drag_move(root, now)?;
+            }
             match input {
                 UiInput::Redraw => redraw = true,
                 #[cfg(any(test, not(target_os = "linux")))]
                 UiInput::Click(x, y) => {
-                    self.click(&state, (x, y), None, None, false)?;
+                    skip_drag_start = self.click(&state, (x, y), None, None, false)?;
                 }
                 #[cfg(target_os = "linux")]
                 UiInput::RootClick {
@@ -950,7 +1175,20 @@ impl<S: Surfaces> Hud<S> {
                     time,
                     predates,
                 } => {
-                    self.click(&state, local, Some(root), Some(time), predates)?;
+                    skip_drag_start =
+                        self.click(&state, local, Some(root), Some(time), predates)?;
+                }
+                UiInput::DragStart { local, root } if self.hidden == 0 => {
+                    if !std::mem::take(&mut skip_drag_start) {
+                        self.drag_start(&state, local, root);
+                    }
+                }
+                UiInput::DragMove { root } if self.hidden == 0 => {
+                    pending_drag_move = Some(root);
+                }
+                UiInput::DragEnd { root } => {
+                    skip_drag_start = false;
+                    self.drag_end(root, now)?;
                 }
                 _ if self.hidden != 0 => {}
                 _ if self.desired_editing && !self.focused_editing => {}
@@ -979,6 +1217,9 @@ impl<S: Surfaces> Hud<S> {
                 }
                 _ => {}
             }
+        }
+        if let Some(root) = pending_drag_move.take() {
+            self.drag_move(root, now)?;
         }
         // A redraw can displace another Stop after this batch has drained.
         for prior in &mut self.prior_stops {
