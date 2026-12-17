@@ -402,12 +402,12 @@ mod tests {
 
     fn fixture_screens() -> [Screen; 2] {
         let left = Rect {
-            width: 2,
+            width: 3,
             height: 2,
             ..FIXTURE_BOUNDS
         };
         let right = Rect {
-            x: 1,
+            x: 0,
             y: 0,
             width: 3,
             height: 3,
@@ -430,15 +430,18 @@ mod tests {
         completed: u32,
         late: u32,
         failure: u32,
+        wait_timed_out: u32,
     }
 
     #[repr(u32)]
-    #[derive(Debug)]
+    #[derive(Clone, Copy, Debug)]
     enum Scenario {
         Success,
         LateImage,
         LateSignal,
         DisplayError,
+        LateContent,
+        Concurrent,
     }
 
     #[link(name = "deskdive_capture_fixture", kind = "static")]
@@ -496,18 +499,28 @@ mod tests {
     #[test]
     fn capture_fixture_preserves_pixels_and_excludes_both_hud_windows() {
         let expected = RgbaImage::from_fn(6, 4, |x, y| {
-            image::Rgba(if x < 2 && y < 2 {
-                [255, 0, 0, 255]
-            } else if x >= 3 && y >= 1 {
+            image::Rgba(if (2..5).contains(&x) && y >= 1 {
                 [0, 0, 255, 255]
+            } else if x < 3 && y < 2 {
+                [255, 0, 0, 255]
             } else {
                 [0, 0, 0, 0]
             })
         });
-        for scenario in [Scenario::Success, Scenario::LateSignal] {
+        for scenario in [
+            Scenario::Success,
+            Scenario::LateSignal,
+            Scenario::Concurrent,
+        ] {
             let (status, stats, mut requests) = fixture_capture([1, 2], scenario);
             assert_eq!(status, 0);
             assert_eq!((stats.lookups, stats.starts, stats.completed), (1, 2, 2));
+            let delayed = u32::from(matches!(scenario, Scenario::LateSignal));
+            assert_eq!(
+                (stats.wait_timed_out, stats.late),
+                (delayed, delayed),
+                "{scenario:?}"
+            );
             assert_eq!(stats.excluded, [0b011; 2]);
             let frame =
                 compose_screenshots(FIXTURE_BOUNDS, fixture_screens().iter(), &mut requests)
@@ -528,17 +541,21 @@ mod tests {
 
     #[test]
     fn capture_fixture_discards_partial_batches() {
-        for (scenario, expected) in [
-            (Scenario::LateImage, (60, 0, 1, 1)),
-            (Scenario::DisplayError, (42, 2, 2, 0)),
+        const ETIMEDOUT: i64 = 60;
+        for (scenario, result, counts) in [
+            (Scenario::LateImage, (ETIMEDOUT, 0), (2, 1, 1)),
+            (Scenario::DisplayError, (42, 2), (2, 2, 0)),
+            (Scenario::LateContent, (ETIMEDOUT, 0), (0, 0, 1)),
         ] {
             let (status, stats, requests) = fixture_capture([1, 2], scenario);
-            // Darwin ETIMEDOUT is 60. The scripted display error is 42.
+            assert_eq!((status, stats.failure), result, "{scenario:?}");
             assert_eq!(
-                (status, stats.failure, stats.completed, stats.late),
-                expected
+                (stats.starts, stats.completed, stats.late),
+                counts,
+                "{scenario:?}"
             );
-            assert_eq!((stats.lookups, stats.starts), (1, 2));
+            assert_eq!(stats.wait_timed_out, u32::from(status == ETIMEDOUT));
+            assert_eq!(stats.lookups, 1);
             assert!(requests.iter().all(|request| request.image.is_none()));
         }
     }
