@@ -152,7 +152,7 @@ impl Application {
                     w.editing = false;
                     w.events.push(UiInput::FocusLost);
                 }
-                if REDRAW.swap(false, Ordering::AcqRel) {
+                if REDRAW.swap(false, Ordering::AcqRel) || crate::settings::redraw() {
                     w.events.push(UiInput::Redraw);
                 }
             }

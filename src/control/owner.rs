@@ -98,6 +98,7 @@ enum Completion {
 }
 
 pub(super) struct Owner {
+    bar_turn: bool,
     status: ControlStatus,
     events: broadcast::Sender<SessionEvent>,
     job: Option<Job>,
@@ -133,6 +134,7 @@ impl Owner {
     ) -> Self {
         Self {
             events: broadcast::channel(256).0,
+            bar_turn: false,
             status: ControlStatus {
                 session_id: Uuid::new_v4().to_string(),
                 generation_id: 1,
@@ -304,16 +306,34 @@ impl Owner {
             Control::Interrupt(envelope, update, reply) => {
                 self.submit(envelope, update, reply.into()).await;
             }
-            Control::Command(text, reply) => self.command(text, Some(reply)).await,
+            Control::Command(text, reply) => self.command(text, Some(reply), false).await,
         }
     }
 
     async fn overlay_event(&mut self, event: OverlayEvent) {
         match event {
+            #[cfg(target_os = "macos")]
+            OverlayEvent::SettingsClicked => {
+                if !matches!(self.status.state, Reviewing | Terminated)
+                    && self.interrupt(Paused).await.is_ok()
+                {
+                    crate::settings::show();
+                }
+            }
             OverlayEvent::StopClicked => {
                 let _ = self.interrupt(Terminated).await;
             }
             OverlayEvent::BeginEdit => {
+                #[cfg(target_os = "macos")]
+                if crate::settings::enabled()
+                    && !crate::settings::configured()
+                    && !matches!(self.status.state, Reviewing | Terminated)
+                {
+                    if self.interrupt(Paused).await.is_ok() {
+                        crate::settings::show();
+                    }
+                    return;
+                }
                 let _ = self.begin_edit().await;
             }
             OverlayEvent::CancelEdit => {
@@ -334,7 +354,18 @@ impl Owner {
             }
             OverlayEvent::SubmitCommand(text) => {
                 if self.status.state == Editing {
-                    self.command(text, None).await;
+                    #[cfg(target_os = "macos")]
+                    if crate::settings::enabled() {
+                        if !crate::settings::configured() {
+                            crate::settings::notice("Choose a Brain in Settings");
+                            if self.interrupt(Paused).await.is_ok() {
+                                crate::settings::show();
+                            }
+                            return;
+                        }
+                        crate::settings::notice("");
+                    }
+                    self.command(text, None, true).await;
                 }
             }
         }
@@ -380,6 +411,10 @@ impl Owner {
     }
 
     async fn begin_edit(&mut self) -> Result<(), ControlError> {
+        #[cfg(target_os = "macos")]
+        if crate::settings::open() {
+            return Err(ControlError::Blocked(Paused));
+        }
         if self.status.state == Terminated {
             return Err(ControlError::Blocked(Terminated));
         }
@@ -387,6 +422,10 @@ impl Owner {
     }
 
     async fn resume(&mut self) -> Result<(), ControlError> {
+        #[cfg(target_os = "macos")]
+        if crate::settings::open() {
+            return Err(ControlError::Blocked(Paused));
+        }
         if self.status.state == Reviewing {
             return Err(ControlError::Blocked(Reviewing));
         }
@@ -400,6 +439,7 @@ impl Owner {
     }
 
     fn retire_generation(&mut self) {
+        self.bar_turn = false;
         self.repeats.reset();
         self.active_command = None;
         self.review_observation = None;
@@ -542,6 +582,10 @@ impl Owner {
                     }
                 }
                 if let Err(error) = &result {
+                    #[cfg(target_os = "macos")]
+                    if self.bar_turn {
+                        crate::settings::notice("Capture failed · check display");
+                    }
                     self.pause_with_error(error).await;
                 }
                 let result = result.map(|input| self.open_brain(input));

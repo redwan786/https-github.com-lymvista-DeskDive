@@ -139,6 +139,8 @@ pub struct ReviewPrompt {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayEvent {
+    #[cfg(target_os = "macos")]
+    SettingsClicked,
     StopClicked,
     ConfirmClicked(u64),
     CancelClicked(u64),

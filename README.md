@@ -78,6 +78,30 @@ Prebuilt `v0.2.0` archives published on GitHub Releases:
 
 Primary tested on Linux X11; prebuilt macOS and Windows archives ship on every release with `SHA256SUMS`.
 
+### Command bar settings on macOS
+
+Start `deskdive mcp` or `deskdive run --text-only` without
+`--config`. Click the gear beside **Stop**. If the bar has no Brain yet,
+clicking the input also opens **DeskDive Settings**. The controller pauses
+while the panel is open. Close the panel before resuming MCP automation.
+
+1. Select Ollama, OpenAI, Gemini, DeepSeek, Anthropic or an OpenAI-compatible
+   endpoint. Gemini uses its chat compatibility endpoint, not the voice API.
+2. Enter the API key if needed. **Test Connection** requests the model list
+   without a screenshot. A successful list request does not establish support
+   for images or tool calls. Pick a model that supports both, or enter its ID.
+3. Select the screen and reply language. **Save** applies the profile to the
+   next typed bar command. **Cancel** discards changes. **Default** restores
+   the launch configuration. Explicit TOML and voice sessions retain their
+   existing routing. Terminal prompts and MCP actions use their own routes.
+
+The selected provider receives bar commands and screenshots. Use loopback
+HTTP for local servers or HTTPS elsewhere. Metadata is saved to
+`~/.config/deskdive/hud.json`. API keys are stored in macOS Keychain under
+`DeskDive.HUD.Brain`, scoped to provider and endpoint. Changing providers or
+choosing Default leaves existing items in Keychain. Use Keychain Access to
+remove keys you no longer need.
+
 ### Run and connect
 
 1. Save API keys locally outside git, or point [`deskdive.example.toml`](deskdive.example.toml) at Ollama or any OpenAI-compatible endpoint:

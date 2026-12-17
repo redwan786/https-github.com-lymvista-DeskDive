@@ -343,7 +343,16 @@ impl Renderer {
             if editing {
                 stroke(&mut p, &bg, ACCENT, 1.5);
             }
-            let (text, color) = if command.is_empty() && !editing && input.width < 228 {
+            #[cfg(target_os = "macos")]
+            let hint = crate::settings::hint();
+            #[cfg(not(target_os = "macos"))]
+            let hint: Option<String> = None;
+            let (text, color) = if command.is_empty()
+                && !editing
+                && let Some(ref label) = hint
+            {
+                (label.as_str(), INK)
+            } else if command.is_empty() && !editing && input.width < 228 {
                 (STATUS_EDITING, MUTED)
             } else if command.is_empty() && !editing {
                 (PLACEHOLDER_INPUT, MUTED)
@@ -367,6 +376,35 @@ impl Renderer {
                     p.fill_rect(cursor, &paint(ACCENT), Transform::identity(), None);
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(r) = layout.settings {
+            let x = r.x as f32 + 18.;
+            let y = r.y as f32 + 18.;
+            let bg = Color::rgb(44, 47, 54);
+            if let Some(path) = rounded(r, 12.) {
+                fill(&mut p, &path, bg);
+            }
+            let mut teeth = PathBuilder::new();
+            for i in 0..8 {
+                for (angle, radius) in [(-0.5, 8.), (-0.24, 10.), (0.24, 10.), (0.5, 8.)] {
+                    let a = (i as f32 + angle) * std::f32::consts::FRAC_PI_4;
+                    let (u, v) = (x + radius * a.cos(), y + radius * a.sin());
+                    if i == 0 && angle == -0.5 {
+                        teeth.move_to(u, v);
+                    } else {
+                        teeth.line_to(u, v);
+                    }
+                }
+            }
+            teeth.close();
+            stroke(&mut p, &teeth.finish().unwrap(), INK, 1.6);
+            stroke(
+                &mut p,
+                &PathBuilder::from_circle(x, y, 3.3).unwrap(),
+                INK,
+                1.6,
+            );
         }
         for (rect, label, background, foreground) in [
             (layout.stop, BTN_STOP, Color::rgb(200, 30, 30), WHITE),

@@ -374,6 +374,21 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     }
     let config = cli.routes()?;
     let models = routing::build_models(&config)?;
+    #[cfg(target_os = "macos")]
+    if cli.config.is_none()
+        && cli.needs_appkit()
+        && config.routing.speech == "disabled"
+        && matches!(
+            cli.command,
+            Command::Mcp { .. }
+                | Command::Run {
+                    headless: false,
+                    ..
+                }
+        )
+    {
+        deskdive::settings::enable(config.routing.brain != "disabled");
+    }
     #[cfg(target_os = "linux")]
     let desktop = linux_desktop(&cli.command)?;
     #[cfg(not(target_os = "linux"))]

@@ -60,3 +60,6 @@ core-graphics = "0.25"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "test-util"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

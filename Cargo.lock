@@ -474,6 +474,7 @@ name = "deskdive"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "clap",
  "core-graphics",
  "cosmic-text",

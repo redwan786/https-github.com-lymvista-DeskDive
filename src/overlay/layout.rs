@@ -56,6 +56,8 @@ pub struct PillLayout {
     pub bounds: Rect,
     pub orb: Rect,
     pub editor: Option<Rect>,
+    #[cfg(target_os = "macos")]
+    pub settings: Option<Rect>,
     pub stop: Option<Rect>,
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
@@ -79,15 +81,24 @@ impl PillLayout {
     /// below the camera housing.
     pub fn with_top_offset(scene: &Scene, host: Rect, top_offset: u32) -> Self {
         let workspace = host;
+        #[cfg(target_os = "macos")]
+        let enabled = crate::settings::enabled();
+        #[cfg(not(target_os = "macos"))]
+        let enabled = false;
+        Self::with_settings(scene, workspace, top_offset, enabled)
+    }
+
+    fn with_settings(scene: &Scene, workspace: Rect, top_offset: u32, enabled: bool) -> Self {
         let paused = scene.pill == PillState::Paused;
         let review = matches!(scene.pill, PillState::Reviewing(_));
         let stopped = scene.pill == PillState::Terminated;
-        let width = match &scene.pill {
+        let gear = enabled && !review && !stopped && workspace.width >= 350;
+        let width = (match &scene.pill {
             PillState::Reviewing(_) => 656,
             PillState::Paused => 672,
             PillState::Terminated => 148,
             _ => 512,
-        }
+        } + if gear { 44 } else { 0 })
         .min(workspace.width);
         // Keep the countdown and review summary on their own rows if the
         // controls would crowd them out. Paused has the longest status label.
@@ -130,6 +141,8 @@ impl PillLayout {
         let cancel = review.then(|| control(74));
         let confirm = review.then(|| control(88));
         let resume = paused.then(|| control(84));
+        #[cfg(target_os = "macos")]
+        let settings = gear.then(|| control(36));
         let orb = Rect {
             x: 8,
             y: if stacked {
@@ -179,6 +192,8 @@ impl PillLayout {
         Self {
             bounds,
             orb,
+            #[cfg(target_os = "macos")]
+            settings,
             editor,
             stop,
             resume,
@@ -202,6 +217,10 @@ impl PillLayout {
         let hit = |r: Option<Rect>| r.is_some_and(|rect| rect.contains(x, y));
         if hit(self.stop) {
             return Some(StopClicked);
+        }
+        #[cfg(target_os = "macos")]
+        if hit(self.settings) {
+            return Some(SettingsClicked);
         }
         if let PillState::Reviewing(p) = state {
             if hit(self.cancel) || (hit(self.confirm) && p.deadline <= now) {
@@ -285,5 +304,73 @@ mod tests {
         };
         let layout = PillLayout::with_top_offset(&scene(), workspace, 10_000);
         assert_eq!(layout.bounds.y + layout.bounds.height as i32, 120);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod settings_tests {
+    use super::*;
+    fn layout(pill: PillState, width: u32) -> PillLayout {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: 720,
+        };
+        PillLayout::with_settings(
+            &Scene {
+                revision: 0,
+                bounds,
+                pill,
+                shapes: vec![],
+            },
+            bounds,
+            DEFAULT_TOP_OFFSET,
+            true,
+        )
+    }
+    #[test]
+    fn gear_preserves_editor_stop_and_resume() {
+        for state in [
+            PillState::Ready,
+            PillState::Editing,
+            PillState::Running,
+            PillState::Paused,
+        ] {
+            for width in [350, 459, 460, 600, 1920] {
+                let layout = layout(state.clone(), width);
+                let gear = layout.settings.unwrap();
+                let editor = layout.editor.unwrap();
+                assert!(editor.width > 0 && editor.x + editor.width as i32 <= gear.x);
+                for (r, event) in [
+                    (gear, OverlayEvent::SettingsClicked),
+                    (layout.stop.unwrap(), OverlayEvent::StopClicked),
+                ] {
+                    assert_eq!(
+                        layout.hit_test(&state, r.x + 18, r.y + 18, Instant::now()),
+                        Some(event)
+                    );
+                }
+                if let Some(r) = layout.resume {
+                    assert_eq!(
+                        layout.hit_test(&state, r.x + 10, r.y + 10, Instant::now()),
+                        Some(OverlayEvent::ResumeClicked)
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn gear_is_absent_during_confirmation_and_after_stop() {
+        let review = layout(
+            PillState::Reviewing(ReviewPrompt {
+                review_id: 1,
+                summary: "Remove".into(),
+                deadline: Instant::now(),
+            }),
+            1920,
+        );
+        assert!(review.settings.is_none() && review.confirm.is_some() && review.cancel.is_some());
+        assert!(layout(PillState::Terminated, 1920).settings.is_none());
     }
 }

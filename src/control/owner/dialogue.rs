@@ -250,7 +250,7 @@ pub(super) struct Microphone {
 }
 
 impl Owner {
-    pub(super) async fn command(&mut self, text: String, reply: Option<Reply<()>>) {
+    pub(super) async fn command(&mut self, text: String, reply: Option<Reply<()>>, bar: bool) {
         let instant = self
             .desktop
             .capabilities()
@@ -280,6 +280,7 @@ impl Owner {
             }
             return;
         }
+        self.bar_turn = bar;
         self.speech = mic;
         if self.speech.is_none() {
             self.listen();
@@ -314,6 +315,16 @@ impl Owner {
     pub(super) fn prepare_brain(&mut self, input: BrainInput, reply: Option<Reply<()>>) {
         let mut work = self.work();
         let request = self.config.capture.clone();
+        #[cfg(target_os = "macos")]
+        let (input, request) = {
+            let (mut input, mut request) = (input, request);
+            if self.bar_turn
+                && let BrainInput::Text(ref mut text) = input
+            {
+                crate::settings::prepare(text, &mut request);
+            }
+            (input, request)
+        };
         let scene = self.scene();
         self.active_command = None;
         self.job = Some(Box::pin(async move {
@@ -352,10 +363,12 @@ impl Owner {
         let ctx = self.stream_context();
         let cancel = ctx.cancellation_token.clone().drop_guard();
         let deadline = Instant::now() + self.config.model_timeout;
-        let events = self
-            .models
-            .brain
-            .open(ctx, stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed());
+        let brain = &self.models.brain;
+        #[cfg(target_os = "macos")]
+        let selected = self.bar_turn.then(crate::settings::brain).flatten();
+        #[cfg(target_os = "macos")]
+        let brain = selected.as_ref().unwrap_or(brain);
+        let events = brain.open(ctx, stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed());
         self.dialogue = Some(Dialogue {
             input,
             events: events.fuse().peekable(),
@@ -471,6 +484,10 @@ impl Owner {
     }
 
     async fn brain_error(&mut self, error: impl std::fmt::Display) {
+        #[cfg(target_os = "macos")]
+        if self.bar_turn {
+            crate::settings::notice("Brain failed · test connection");
+        }
         if let Some(pending) = &mut self.pending {
             pending.withdraw(None);
             self.dialogue = None;
@@ -558,6 +575,10 @@ impl Owner {
             BrainEvent::Finished => self.dialogue.as_mut().unwrap().finishing = true,
             BrainEvent::Interrupted => self.barge_in().await,
             BrainEvent::TextDelta(text) => {
+                #[cfg(target_os = "macos")]
+                if self.bar_turn {
+                    crate::settings::answer(&text);
+                }
                 let _ = self.events.send(SessionEvent::Text(text));
             }
         }
@@ -660,7 +681,7 @@ impl Owner {
                 if self.status.state == Running
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {
-                    self.command(text, None).await;
+                    self.command(text, None, false).await;
                     return;
                 }
                 BrainInput::Text(text)
