@@ -14,6 +14,7 @@ use crate::{
         SessionState, Update,
     },
     desktop::{CaptureRequest, Observation},
+    models::{ModelError, brain},
     overlay::OverlayShape,
     ui_copy::ERR_MCP_BLOCKED,
 };
@@ -361,6 +362,12 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
             )
         }
     };
+    // Apply the limits a model tool call gets (scroll ticks, click count,
+    // normalized points, overlay sizes) before anything reaches the owner.
+    let update = brain::validated(update).map_err(|err| match err {
+        ModelError::Protocol(reason) => error(-32602, reason),
+        other => error(-32602, other.to_string()),
+    })?;
     let outcome = control
         .submit(header, update)
         .await

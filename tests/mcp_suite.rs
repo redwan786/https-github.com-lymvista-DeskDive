@@ -330,3 +330,49 @@ async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
     }
     assert!(!io.trace.lock().unwrap().contains(&"observe"));
 }
+
+#[tokio::test]
+async fn desktop_act_applies_the_same_action_limits_as_model_tool_calls() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let point = json!({"point":{"x":0.5,"y":0.5}});
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_act", json!({"action":{"scroll":{"target":point,"delta":100_000}}})),
+            call(2, "desktop_act", json!({"action":{"scroll":{"target":point,"delta":0}}})),
+            call(3, "desktop_act", json!({"action":{"click":{"target":point,"button":"left","count":0}}})),
+            call(4, "desktop_act", json!({"action":{"click":{"target":{"point":{"x":1.5,"y":0.5}},"button":"left","count":1}}})),
+            call(5, "desktop_act", json!({"action":{"key":{"chord":[" "]}}})),
+            call(6, "desktop_act", json!({"update":{"semantic_action":{"intent":"launch_app","target":" ","expected_effect":"Notes opens"}}})),
+            call(7, "overlay_annotate", json!({"shapes":[{"box":{"bounds":{"x":0,"y":0,"width":0,"height":5}}}]})),
+        ],
+    )
+    .await;
+    assert_eq!(replies.len(), 7);
+    for reply in &replies {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    assert!(
+        replies[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("[-20,20]")
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+
+    let replies = exchange(
+        &control,
+        &[call(
+            8,
+            "desktop_act",
+            json!({"action":{"scroll":{"target":point,"delta":-20}}}),
+        )],
+    )
+    .await;
+    assert!(replies[0]["result"].is_object(), "{}", replies[0]);
+    assert!(matches!(
+        io.applied.lock().unwrap().as_slice(),
+        [(_, Primitive::Scroll { delta: -20, .. })]
+    ));
+}
