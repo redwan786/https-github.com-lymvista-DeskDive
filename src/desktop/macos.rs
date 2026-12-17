@@ -29,25 +29,26 @@ pub(crate) struct Hud {
 pub(crate) struct HudState {
     pub(crate) visible: Option<Hud>,
     generation: u64,
-    changing: bool,
+    show_pending: bool,
 }
 
 impl HudState {
-    pub(crate) fn begin_visibility_change(&mut self) {
-        self.changing = true;
+    pub(crate) fn begin_show(&mut self) {
+        self.show_pending = true;
         self.generation = self.generation.wrapping_add(1);
     }
 
     pub(crate) fn publish(&mut self, visible: Option<Hud>) {
-        if self.visible.map(|hud| hud.ids) != visible.map(|hud| hud.ids) {
+        // Hiding a window cannot add pixels outside the active exclusion filter.
+        if visible.is_some_and(|hud| Some(hud.ids) != self.visible.map(|hud| hud.ids)) {
             self.generation = self.generation.wrapping_add(1);
         }
         self.visible = visible;
-        self.changing = false;
+        self.show_pending = false;
     }
 
     fn snapshot(&self) -> Option<([u32; 2], u64)> {
-        if self.changing || self.visible.is_some_and(|hud| hud.ids.contains(&0)) {
+        if self.show_pending || self.visible.is_some_and(|hud| hud.ids.contains(&0)) {
             return None;
         }
         Some((
@@ -60,7 +61,7 @@ impl HudState {
 pub(crate) static HUD: Mutex<HudState> = Mutex::new(HudState {
     visible: None,
     generation: 0,
-    changing: false,
+    show_pending: false,
 });
 
 unsafe extern "C" {
@@ -396,26 +397,25 @@ mod tests {
     #[test]
     fn hud_snapshot_detects_transient_visibility_and_requires_both_ids() {
         let mut state = HudState::default();
-        let hidden = state.snapshot();
-        state.begin_visibility_change();
-        assert_eq!(state.snapshot(), None);
-        state.publish(Some(Hud {
-            ids: [1, 0],
-            pill: CGRect::default(),
-        }));
-        assert_eq!(state.snapshot(), None);
         let hud = Hud {
             ids: [1, 2],
             pill: CGRect::default(),
         };
+        state.begin_show();
+        state.publish(Some(Hud { ids: [1, 0], ..hud }));
+        assert_eq!(state.snapshot(), None);
         state.publish(Some(hud));
         let shown = state.snapshot().unwrap();
         state.publish(Some(hud));
         assert_eq!(state.snapshot(), Some(shown));
-        state.begin_visibility_change();
+        state.publish(Some(Hud { ids: [1, 3], ..hud }));
+        let (_, generation) = state.snapshot().unwrap();
+        assert_ne!(generation, shown.1);
         state.publish(None);
-        assert_eq!(state.snapshot().unwrap().0, [0, 0]);
-        assert_ne!(state.snapshot(), hidden);
+        assert_eq!(state.snapshot(), Some(([0, 0], generation)));
+        state.begin_show();
+        assert_eq!(state.snapshot(), None);
+        assert_ne!(state.generation, generation);
     }
 
     #[test]

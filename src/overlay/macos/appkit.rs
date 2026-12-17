@@ -403,10 +403,10 @@ impl Windows {
         if self.visible == visible {
             return Ok(());
         }
-        HUD.lock().unwrap().begin_visibility_change();
         self.visible = visible;
         unsafe {
             if visible {
+                HUD.lock().unwrap().begin_show();
                 msg!(self.canvas.0, c"orderFrontRegardless", ());
                 msg!(self.pill.0, c"orderFrontRegardless", ());
                 self.publish();
