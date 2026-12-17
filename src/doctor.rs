@@ -271,7 +271,20 @@ async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), su
             } => {
                 report.check("Display session", true, format!("{session}, {how}"), "");
                 if let Some(note) = control.note {
-                    report.check("Display control", true, note, "");
+                    if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+                        desktop
+                            .split(':')
+                            .any(|part| part.eq_ignore_ascii_case("GNOME"))
+                    }) {
+                        report.check(
+                            "Display control",
+                            false,
+                            "On GNOME Wayland, XWayland cannot capture native Wayland windows. The frame may be black.",
+                            "Use an Xorg session for full desktop capture.",
+                        );
+                    } else {
+                        report.check("Display control", true, note, "");
+                    }
                 }
                 if control.backend == Session::Wayland {
                     return wayland_display(report).await;

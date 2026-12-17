@@ -451,7 +451,7 @@ fn fake_wayland() -> FakeWayland {
 
 /// Hyprland, GNOME and KDE all export `DISPLAY` for XWayland beside their own socket.
 #[cfg(target_os = "linux")]
-fn doctor_on_wayland_with_xwayland(extra: &[&str]) -> Option<serde_json::Value> {
+fn doctor_on_wayland_with_xwayland(desktop: &str, extra: &[&str]) -> Option<serde_json::Value> {
     let (display, _) = isolated_display()?;
     let home = tempfile::tempdir().unwrap();
     let wayland = fake_wayland();
@@ -469,6 +469,7 @@ fn doctor_on_wayland_with_xwayland(extra: &[&str]) -> Option<serde_json::Value> 
             ("WAYLAND_DISPLAY", "wayland-test"),
             ("XDG_SESSION_TYPE", "wayland"),
             ("DISPLAY", &xwayland),
+            ("XDG_CURRENT_DESKTOP", desktop),
         ],
         extra,
     ))
@@ -477,7 +478,7 @@ fn doctor_on_wayland_with_xwayland(extra: &[&str]) -> Option<serde_json::Value> 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_wayland_desktop_with_xwayland_is_reported_as_wayland_but_still_driven_through_x11() {
-    let Some(report) = doctor_on_wayland_with_xwayland(&[]) else {
+    let Some(report) = doctor_on_wayland_with_xwayland("sway", &[]) else {
         return;
     };
     let session = check(&report, "Display session");
@@ -505,8 +506,20 @@ fn a_wayland_desktop_with_xwayland_is_reported_as_wayland_but_still_driven_throu
 
 #[cfg(target_os = "linux")]
 #[test]
+fn gnome_wayland_warns_about_the_xwayland_capture_limit() {
+    let Some(report) = doctor_on_wayland_with_xwayland("ubuntu:GNOME", &[]) else {
+        return;
+    };
+    let control = check(&report, "Display control");
+    assert_eq!(control["ok"], false);
+    assert!(control["detail"].as_str().unwrap().contains("black"));
+    assert!(control["fix"].as_str().unwrap().contains("Xorg"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn choosing_wayland_selects_the_native_path_even_beside_xwayland() {
-    let Some(report) = doctor_on_wayland_with_xwayland(&["--session", "wayland"]) else {
+    let Some(report) = doctor_on_wayland_with_xwayland("sway", &["--session", "wayland"]) else {
         return;
     };
     let session = check(&report, "Display session");

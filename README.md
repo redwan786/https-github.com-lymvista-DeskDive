@@ -100,7 +100,7 @@ Direct [`v0.3.0` release](https://github.com/lymvista/DeskDive/releases/tag/v0.3
 
 - **Windows first run**: Binaries are not Authenticode-signed yet. Verify the archive against `SHA256SUMS` if desired, and click **More info -> Run anyway** if SmartScreen prompts.
 - **macOS setup**: See [docs/macos.md](docs/macos.md) for Gatekeeper clearance (`xattr -d com.apple.quarantine`), Screen Recording + Accessibility permissions, notch placement, and macOS 14+ `ScreenCaptureKit` details.
-- **Linux X11 / Wayland**: Primarily tested on Linux X11; Wayland desktops with XWayland work automatically, and `--features wayland` capture is documented in [docs/wayland.md](docs/wayland.md) (`v0.3.0` Linux x86_64 binaries are built on Ubuntu 24.04 for `GLIBC 2.39` compatibility).
+- **Linux X11 / Wayland**: DeskDive uses XWayland automatically when available. On GNOME Wayland this can yield a black frame. Native `--features wayland` capture supports wlroots and KDE Plasma only. Use an Xorg session for full capture on GNOME. See [docs/wayland.md](docs/wayland.md) (`v0.3.0` Linux x86_64 binaries are built on Ubuntu 24.04 for `GLIBC 2.39` compatibility).
 
 ---
 

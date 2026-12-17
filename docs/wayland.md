@@ -2,6 +2,10 @@
 
 On Linux, DeskDive detects your display server automatically and checks that it actually answers, so a Wayland desktop that also exposes XWayland is recognized cleanly. Run `deskdive doctor` to inspect what was detected and why.
 
+## GNOME Wayland
+
+DeskDive cannot capture the full GNOME Wayland desktop yet. The default XWayland fallback cannot see native Wayland windows, so the frame may be black even when the X11 capture check succeeds. `deskdive doctor` warns about this under **Display control**. Neither `--session x11` nor the current native Wayland backends solve this on GNOME. For full desktop capture, log in to an Xorg session if available.
+
 ## Session selection and prompts
 
 In rare ambiguous cases (such as a nested compositor), an interactive terminal asks once and remembers your choice if you answer `y` to `"Remember this choice?"`. In non-interactive contexts (pipes, or `deskdive mcp` where stdin carries JSON-RPC), DeskDive uses what the session declares and logs the chosen backend and override options.
