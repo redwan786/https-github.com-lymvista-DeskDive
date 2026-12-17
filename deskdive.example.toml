@@ -35,6 +35,18 @@ thinking = true
 reasoning_effort = "low"
 api_key_env = "DEEPSEEK_API_KEY"
 
+# Local Ollama needs no key. Ollama Cloud (endpoint https://ollama.com)
+# reads OLLAMA_API_KEY unless api_key_env names another variable.
+# [profiles.ollama]
+# adapter = "ollama"
+# model = "qwen3.5:4b"
+# endpoint = "http://127.0.0.1:11434"
+#
+# [profiles.ollama_cloud]
+# adapter = "ollama"
+# model = "gpt-oss:120b"
+# endpoint = "https://ollama.com"
+
 # Keep one local GPU worker running at a time.
 # Qwen led marker calibration but missed all four dialog controls.
 # Use direct coordinates for known targets. Test grounding before enabling clicks.

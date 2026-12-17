@@ -561,6 +561,27 @@ data: {"type":"message_stop"}
 }
 
 #[tokio::test]
+async fn ollama_endpoint_naming_the_api_prefix_posts_once_to_api_chat_with_its_key() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "ollama");
+    p.endpoint = Some(format!("http://{}/api/", listener.local_addr().unwrap()));
+    let model = brain::build(&p, Some("cloud-key")).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        assert!(req.head.starts_with("POST /api/chat "), "{}", req.head);
+        assert!(req.head.contains("authorization: Bearer cloud-key\r\n"));
+        req.respond(
+            "application/x-ndjson",
+            r#"{"message":{"role":"assistant","content":"ok"},"done":true}"#,
+        )
+        .await;
+    });
+    let output = run(&*model, vec![BrainInput::Text("hi".into())]).await;
+    assert_eq!(output[0], BrainEvent::TextDelta("ok".into()));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_auth() {
     let listener = bind().await;
     let mut p = profile(&listener, "ollama");

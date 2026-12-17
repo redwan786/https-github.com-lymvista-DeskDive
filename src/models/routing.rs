@@ -164,6 +164,14 @@ impl ProfileConfig {
             {
                 "OPENAI_API_KEY"
             }
+            // Ollama Cloud requires a key. Local and LAN servers don't.
+            "ollama"
+                if self.endpoint.as_deref().is_some_and(|url| {
+                    Url::parse(url).is_ok_and(|u| u.host_str() == Some("ollama.com"))
+                }) =>
+            {
+                "OLLAMA_API_KEY"
+            }
             _ => return None,
         })
     }
@@ -359,6 +367,32 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ollama_cloud_defaults_to_an_ollama_key() {
+        let ollama = |endpoint: Option<&str>| ProfileConfig {
+            endpoint: endpoint.map(String::from),
+            ..ProfileConfig::new("ollama")
+        };
+        for endpoint in ["https://ollama.com", "https://ollama.com/api"] {
+            assert_eq!(
+                ollama(Some(endpoint)).credential_env(),
+                Some("OLLAMA_API_KEY")
+            );
+        }
+        for endpoint in [
+            None,
+            Some("http://127.0.0.1:11434"),
+            Some("http://gpu.lan:11434"),
+        ] {
+            assert_eq!(ollama(endpoint).credential_env(), None, "{endpoint:?}");
+        }
+        let custom = ProfileConfig {
+            api_key_env: Some("MY_OLLAMA_KEY".into()),
+            ..ollama(Some("https://ollama.com"))
+        };
+        assert_eq!(custom.credential_env(), Some("MY_OLLAMA_KEY"));
+    }
 
     #[test]
     fn resolved_credentials_are_redacted() {

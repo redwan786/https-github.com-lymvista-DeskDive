@@ -280,7 +280,12 @@ impl Chat {
         } else {
             "authorization"
         };
-        let transport = Transport::new(profile.endpoint_url()?, api_key, header)?;
+        let endpoint = profile.endpoint_url()?;
+        let endpoint = match protocol {
+            Protocol::Ollama => ollama::server_root(endpoint),
+            _ => endpoint,
+        };
+        let transport = Transport::new(endpoint, api_key, header)?;
         if transport.websocket() {
             return Err(ModelError::Config(
                 "Chat completion requires an HTTP endpoint".into(),
