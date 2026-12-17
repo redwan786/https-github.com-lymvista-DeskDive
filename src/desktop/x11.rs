@@ -513,7 +513,6 @@ impl Driver for X11Desktop {
 mod tests {
     use super::*;
     use crate::overlay::{Overlay, OverlayShape, PillState, Scene, X11Overlay};
-    use futures::executor::block_on;
     use x11rb::{
         protocol::{
             Event,
@@ -586,10 +585,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn isolated_xvfb_composite_capture() -> XResult<()> {
+    #[tokio::test]
+    async fn isolated_xvfb_composite_capture() -> XResult<()> {
         if let Ok(mode) = std::env::var(CHILD) {
-            return composited_session(mode == "shm");
+            return composited_session(mode == "shm").await;
         }
         let test = "isolated_xvfb_composite_capture";
         run_xvfb(test, "shm", "+extension MIT-SHM")?;
@@ -615,9 +614,9 @@ mod tests {
         let desktop = X11Desktop::new()?;
         let clean = desktop.capture(BOUNDS)?;
         let lower = X11Overlay::new()?;
-        let first = watch_hud(&c, &desktop, &lower)?;
+        let first = watch_hud(&c, &desktop, &lower).await?;
         let upper = X11Overlay::new()?;
-        let huds = [first, watch_hud(&c, &desktop, &upper)?];
+        let huds = [first, watch_hud(&c, &desktop, &upper).await?];
         let before = hud_stack(&c, desktop.root, &huds)?;
         assert_eq!(before.last(), Some(&huds[1].pill));
 
@@ -636,7 +635,7 @@ mod tests {
         // A new HUD first shown during the hide belongs above both existing HUDs.
         lower.hide_for_capture().await?;
         let newest = X11Overlay::new()?;
-        let third = watch_hud(&c, &desktop, &newest)?;
+        let third = watch_hud(&c, &desktop, &newest).await?;
         lower.restore_after_capture().await?;
         let mut expected = before;
         expected.extend([third.canvas, third.pill]);
@@ -648,26 +647,26 @@ mod tests {
         Ok(())
     }
 
-    fn composited_session(shm: bool) -> XResult<()> {
+    async fn composited_session(shm: bool) -> XResult<()> {
         let (c, screen) = x11rb::connect(None)?;
         let root = c.setup().roots[screen].root;
         let (app, cm) = redirected_app(&c, root)?;
         let desktop = X11Desktop::new()?;
         assert_eq!(desktop.uses_shm(), shm);
         let overlay = X11Overlay::new()?;
-        let first = watch_hud(&c, &desktop, &overlay)?;
-        block_on(overlay.hide_for_capture())?;
+        let first = watch_hud(&c, &desktop, &overlay).await?;
+        overlay.hide_for_capture().await?;
         // A new worker registers its hidden surfaces before its first scene.
         // The previous HUD remains mapped throughout this handover.
         let next = X11Overlay::new()?;
         verify_direct(&c, &desktop, app)?;
         check_windows(&c, std::slice::from_ref(&first), false)?;
-        let huds = [first, watch_hud(&c, &desktop, &next)?];
+        let huds = [first, watch_hud(&c, &desktop, &next).await?];
         assert!(desktop.capture(BOUNDS)?.pixels().all(|p| p.0 == RED));
         verify_mixed(&c, &desktop)?;
         check_windows(&c, &huds, false)?;
         verify_fallback(&c, &desktop, &huds, app, cm)?;
-        block_on(overlay.restore_after_capture())?;
+        overlay.restore_after_capture().await?;
         Ok(())
     }
 
@@ -697,7 +696,7 @@ mod tests {
         Ok((app, cm))
     }
 
-    fn watch_hud(
+    async fn watch_hud(
         c: &RustConnection,
         desktop: &X11Desktop,
         overlay: &X11Overlay,
@@ -705,7 +704,7 @@ mod tests {
         let key = ScreenKey::new(desktop.screen, desktop.root);
         let hud = key.huds().windows.pop().unwrap();
         assert!(!hud.visible);
-        block_on(overlay.present(Scene {
+        let scene = Scene {
             revision: 1,
             bounds: BOUNDS,
             shapes: vec![OverlayShape::Box {
@@ -717,7 +716,8 @@ mod tests {
                 },
             }],
             pill: PillState::Running,
-        }))?;
+        };
+        overlay.present(scene).await?;
         for window in [hud.canvas, hud.pill] {
             c.change_window_attributes(
                 window,
