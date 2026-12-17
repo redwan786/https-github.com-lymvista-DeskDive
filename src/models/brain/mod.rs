@@ -11,6 +11,9 @@ mod responses;
 pub(super) mod tools;
 pub(super) mod transport;
 
+/// MCP requests use the same action limits as model tool calls.
+pub use tools::validated;
+
 use std::sync::Arc;
 
 use super::{Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig};
