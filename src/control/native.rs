@@ -20,6 +20,15 @@ pub(super) fn focused(observation: &Observation, target: &str) -> bool {
 }
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
+    #[cfg(target_os = "windows")]
+    if intent == "open_url" {
+        validate(intent, target)?;
+        let url = target.to_owned();
+        return tokio::task::spawn_blocking(move || shell_open(&url))
+            .await
+            .map_err(|err| DesktopError::Backend(err.to_string()))?
+            .map_err(|err| DesktopError::Backend(format!("{intent} failed: {err}")).into());
+    }
     let mut command = launcher(intent, target)?;
     let status = command
         .stdin(Stdio::null())
@@ -35,7 +44,31 @@ pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlErro
     Ok(())
 }
 
-fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
+/// Ask the shell directly. `explorer.exe` exits with 1 even when it succeeds,
+/// so its status cannot tell an opened target from a failed one.
+#[cfg(target_os = "windows")]
+fn shell_open(file: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::{
+        Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
+        WindowsAndMessaging::SW_SHOWNORMAL,
+    };
+    let file: Vec<u16> = file.encode_utf16().chain([0]).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpFile: file.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: `info` is fully initialized and `file` is NUL-terminated and
+    // outlives this synchronous call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn validate(intent: &str, target: &str) -> Result<(), ControlError> {
     if target.trim().is_empty()
         || target.trim().starts_with('-')
         || target.contains(char::is_control)
@@ -55,6 +88,11 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
             "Expected an application name".into(),
         ));
     }
+    Ok(())
+}
+
+fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
+    validate(intent, target)?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut command;
     #[cfg(target_os = "linux")]
@@ -111,12 +149,12 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
                  $app = $apps | Where-Object { $_.AppID -ieq $t } | Select-Object -First 1; \
                  if (-not $app) { $app = $apps | Where-Object { $_.Name -ieq $t } | Select-Object -First 1 }; \
                  if (-not $app) { $app = $apps | Where-Object { $_.Name.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1 }; \
-                 if ($app) { $arg = 'shell:AppsFolder\\' + $app.AppID; Start-Process -FilePath explorer.exe -ArgumentList ('\"' + $arg.Replace('\"', '\"\"') + '\"'); exit 0 }; \
+                 if ($app) { try { Start-Process -FilePath ('shell:AppsFolder\\' + $app.AppID) -ErrorAction Stop; exit 0 } catch { exit 1 } }; \
                  exit 1",
             ]);
         } else {
-            command = Command::new("explorer.exe");
-            command.arg(target);
+            // open_url goes through `shell_open`.
+            return Err(ControlError::InvalidRequest("Unknown intent".into()));
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -181,9 +219,12 @@ mod tests {
             chrome_cmd.get_args().collect::<Vec<_>>(),
             firefox_cmd.get_args().collect::<Vec<_>>()
         );
+    }
 
-        let url = launcher("open_url", "https://example.org").unwrap();
-        assert_eq!(url.as_std().get_program(), "explorer.exe");
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_shell_open_reports_a_missing_target() {
+        assert!(shell_open("shell:AppsFolder\\DeskDive.NoSuchApp!App").is_err());
     }
 
     #[test]
