@@ -184,7 +184,11 @@ pub(super) fn key(key: &str, pressed: bool) -> Result<(), DesktopError> {
     if is_extended_key(vk, code) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
-    send(&[keyboard(vk, code as u16 & 0xff, flags)])
+    press_with_layout(
+        keyboard(vk, code as u16 & 0xff, flags),
+        layout_modifiers(key),
+        pressed,
+    )
 }
 
 pub(super) fn type_char(ch: char) -> Result<(), DesktopError> {
@@ -199,6 +203,66 @@ fn unicode_pairs(ch: char, inputs: &mut [INPUT; 4]) -> &[INPUT] {
         written += 2;
     }
     &inputs[..written]
+}
+
+/// Modifier bits in the high byte of `VkKeyScanW`, with the key each means.
+/// AltGr is reported as Ctrl+Alt.
+const LAYOUT_MODIFIERS: [(u8, u16); 3] = [(1, VK_SHIFT), (2, VK_CONTROL), (4, VK_MENU)];
+
+/// Modifiers the active layout combines with a printable symbol's key:
+/// `?` is Shift with the `/` key on a US layout, `@` is AltGr with Q on a
+/// German one. Letters, digits and named keys need none.
+fn layout_modifiers(key: &str) -> u8 {
+    match key.as_bytes() {
+        [byte] if !byte.is_ascii_alphanumeric() => {
+            let code = unsafe { VkKeyScanW(u16::from(*byte)) };
+            if code == -1 {
+                0
+            } else {
+                (code as u16 >> 8) as u8
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn held(vk: u16) -> bool {
+    // The high bit, the sign of the result, is set while the key is down.
+    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+    state < 0
+}
+
+fn modifier(vk: u16, pressed: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+    keyboard(vk, scan, if pressed { 0 } else { KEYEVENTF_KEYUP })
+}
+
+/// Press a key with the layout modifiers its symbol needs. A modifier that
+/// is not already held goes down before the key and back up right after it,
+/// so the target reads the shifted symbol on key-down and no added modifier
+/// outlives the press. A release sends only the key.
+fn press_with_layout(input: INPUT, modifiers: u8, pressed: bool) -> Result<(), DesktopError> {
+    let added: Vec<u16> = LAYOUT_MODIFIERS
+        .iter()
+        .filter(|&&(bit, vk)| pressed && modifiers & bit != 0 && !held(vk))
+        .map(|&(_, vk)| vk)
+        .collect();
+    let mut down = 0;
+    let mut result = Ok(());
+    for &vk in &added {
+        result = send(&[modifier(vk, true)]);
+        if result.is_err() {
+            break;
+        }
+        down += 1;
+    }
+    if result.is_ok() {
+        result = send(&[input]);
+    }
+    for &vk in added[..down].iter().rev() {
+        result = result.and(send(&[modifier(vk, false)]));
+    }
+    result
 }
 
 struct Watch {
@@ -511,5 +575,32 @@ mod tests {
             })
             .count();
         assert_eq!(taps, 2);
+    }
+
+    #[test]
+    fn printable_symbols_carry_the_layout_modifiers_they_need() {
+        for byte in b'!'..=b'~' {
+            let key = char::from(byte).to_string();
+            let code = unsafe { VkKeyScanW(u16::from(byte)) };
+            let expected = if byte.is_ascii_alphanumeric() || code == -1 {
+                0
+            } else {
+                (code as u16 >> 8) as u8
+            };
+            assert_eq!(layout_modifiers(&key), expected, "{key}");
+        }
+        for key in ["a", "Z", "7", "enter", "f5", "ctrl", "shift"] {
+            assert_eq!(layout_modifiers(key), 0, "{key}");
+        }
+        // United States layout: the symbols above the digits and on the
+        // shifted half of punctuation keys need Shift, their base keys don't.
+        if unsafe { GetKeyboardLayout(0) } as usize & 0xffff == 0x0409 {
+            for key in ["?", "!", "@", "#", ":", "+", "{", "\"", "~", "_"] {
+                assert_eq!(layout_modifiers(key), 1, "{key}");
+            }
+            for key in ["/", ";", "=", "[", "'", "`", "-", ".", ","] {
+                assert_eq!(layout_modifiers(key), 0, "{key}");
+            }
+        }
     }
 }
